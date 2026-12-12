@@ -71,10 +71,10 @@ namespace RealtimeMesh
 		const bool bVertexCountChanged = (Positions ? Positions->Num() : 0) != NumVerticesBeforeEdit;
 
 		bool bRefresh = false;
-		for (const FRealtimeMeshStreamKey& Key : EditedStreams)
+		for (const FRealtimeMeshStreamKey& StreamKey : EditedStreams)
 		{
-			bRefresh |= Key == FRealtimeMeshStreams::Triangles || IsPolyGroupDataKey(Key)
-				|| (Key == FRealtimeMeshStreams::Position && bVertexCountChanged);
+			bRefresh |= StreamKey == FRealtimeMeshStreams::Triangles || IsPolyGroupDataKey(StreamKey)
+				|| (StreamKey == FRealtimeMeshStreams::Position && bVertexCountChanged);
 		}
 
 		if (bRefresh)

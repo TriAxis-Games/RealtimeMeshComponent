@@ -73,6 +73,8 @@ namespace RealtimeMesh::Diagnostics
 #else
 	struct FScopedRayTracingInstanceGather
 	{
+		// User-provided, so a local of this type is not an unreferenced variable to MSVC (C4101).
+		FScopedRayTracingInstanceGather() { }
 	};
 #endif
 

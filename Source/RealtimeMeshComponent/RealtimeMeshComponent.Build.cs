@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using EpicGames.Core;
 using UnrealBuildBase;
 using UnrealBuildTool;
+using Microsoft.Extensions.Logging;
 
 public class RealtimeMeshComponent : ModuleRules
 {
@@ -14,8 +15,7 @@ public class RealtimeMeshComponent : ModuleRules
     // Detects the runtime-Nanite provider engine fork by scanning NaniteResources.h for the
     // UE_NANITE_PROVIDER_API_VERSION marker (the header exists on stock and fork engines alike, so
     // __has_include can't tell them apart). Returns the provider API version, or 0 without the fork.
-    // Static so RealtimeMeshNanite.Build.cs can reuse it.
-    public static int GetNaniteProviderApiVersion()
+    static int GetNaniteProviderApiVersion()
     {
         if (CachedProviderApiVersion < 0)
         {
@@ -24,7 +24,7 @@ public class RealtimeMeshComponent : ModuleRules
             string ForceStock = Environment.GetEnvironmentVariable("RMC_FORCE_STOCK_NANITE");
             if (!string.IsNullOrEmpty(ForceStock) && ForceStock != "0")
             {
-                Log.TraceInformation("RealtimeMesh: RMC_FORCE_STOCK_NANITE set - forcing stock Nanite path (tier B/C), ignoring any provider fork.");
+                Log.Logger.LogInformation("RealtimeMesh: RMC_FORCE_STOCK_NANITE set - forcing stock Nanite path (tier B/C), ignoring any provider fork.");
                 CachedProviderApiVersion = 0;
                 return CachedProviderApiVersion;
             }
@@ -44,7 +44,7 @@ public class RealtimeMeshComponent : ModuleRules
                 else if (Regex.IsMatch(Text, @"struct\s+FResourcesProvider\b"))
                 {
                     CachedProviderApiVersion = 1;
-                    Log.TraceInformation("RealtimeMesh: detected the Nanite provider fork via the struct-name heuristic (UE_NANITE_PROVIDER_API_VERSION macro not found - stale fork checkout).");
+                    Log.Logger.LogInformation("RealtimeMesh: detected the Nanite provider fork via the struct-name heuristic (UE_NANITE_PROVIDER_API_VERSION macro not found - stale fork checkout).");
                 }
             }
         }
