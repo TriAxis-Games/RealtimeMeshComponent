@@ -10,10 +10,7 @@
 #include "RealtimeMeshCoreFwd.generated.h"
 
 
-// This plugin requires UE 5.5+ (enforced by the static_assert below); the supported engine range is
-// 5.5-5.8. In-range, RMC_ENGINE_ABOVE_5_4 and RMC_ENGINE_ABOVE_5_5 are always true and
-// RMC_ENGINE_BELOW_5_5 is always false, so they are not used to guard code (the macros are kept as
-// public vocabulary). The 5.6/5.7/5.8 macros distinguish the supported engine versions.
+// Supported engines are 5.5-5.9, so the 5.4/5.5 macros are constant and kept only as public vocabulary.
 #define RMC_ENGINE_ABOVE_5_4 (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4))
 #define RMC_ENGINE_BELOW_5_5 (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 5)
 #define RMC_ENGINE_ABOVE_5_5 (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 5))
@@ -25,14 +22,12 @@
 #define RMC_ENGINE_ABOVE_5_8 (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8))
 #define RMC_ENGINE_BELOW_5_9 (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9)
 #define RMC_ENGINE_ABOVE_5_9 (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9))
+#define RMC_ENGINE_ABOVE_5_10 (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 10))
 
-// This version of the RMC is only supported by engine version 5.5.0 and above
 static_assert(RMC_ENGINE_ABOVE_5_5);
 
-// --- Runtime Nanite build tiers (see RMC-Plan-Nanite-Stock-Engine-Fallback) ---
-// RMC_NANITE_ENGINE_PROVIDER is defined by RealtimeMeshComponent.Build.cs from the engine-header probe
-// (1 = the Nanite::FResourcesProvider fork present, 0 = stock). Defaulted here so a foreign build system
-// that consumes these headers without the Build.cs definitions still compiles (safe = assume stock).
+// Set by RealtimeMeshComponent.Build.cs (1 = Nanite::FResourcesProvider engine fork). Defaults to stock
+// so headers still compile under build systems that don't supply it.
 #ifndef RMC_NANITE_ENGINE_PROVIDER
 	#define RMC_NANITE_ENGINE_PROVIDER 0
 #endif
@@ -40,18 +35,15 @@ static_assert(RMC_ENGINE_ABOVE_5_5);
 	#define RMC_NANITE_ENGINE_PROVIDER_VERSION 0
 #endif
 
-// Runtime-Nanite availability: either the provider fork (tier A), or a stock engine whose GPU page/cluster
-// layout the RMC encoder has been validated against — the 5.5–5.8 window today (tier B; the encoder emits
-// the pre-5.7 page/fixup/hierarchy layout on 5.5/5.6 and the 5.7/5.8 layout above). See the version fence
-// in NaniteCluster.h before extending to a newer stock engine. When false (tier C) the Nanite module
-// compiles to stubs and runtime Nanite is unavailable.
-#define RMC_NANITE_AVAILABLE (RMC_NANITE_ENGINE_PROVIDER || (RMC_ENGINE_ABOVE_5_5 && !RMC_ENGINE_ABOVE_5_9))
+// Runtime Nanite needs either the provider fork or a stock engine whose GPU page layout the encoder has
+// been validated against (5.5-5.9; see the version fence in NaniteEngineLayout.h before extending). Otherwise
+// the Nanite module compiles to stubs. Must match TAN_NANITE_AVAILABLE (asserted in RealtimeMeshNaniteAdapter.cpp).
+#define RMC_NANITE_AVAILABLE (RMC_NANITE_ENGINE_PROVIDER || (RMC_ENGINE_ABOVE_5_5 && !RMC_ENGINE_ABOVE_5_10))
 
 #define REALTIME_MESH_MAX_TEX_COORDS MAX_STATIC_TEXCOORDS
 #define REALTIME_MESH_MAX_LODS MAX_STATIC_MESH_LODS
 #define REALTIME_MESH_MAX_LOD_INDEX (REALTIME_MESH_MAX_LODS - 1)
 
-// Maximum number of elements in a vertex stream 
 #define REALTIME_MESH_MAX_STREAM_ELEMENTS 8
 #define REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE 3
 
@@ -69,12 +61,18 @@ namespace RealtimeMesh
 
 
 
+/** How an update reached the render proxy. */
 UENUM(BlueprintType)
 enum class ERealtimeMeshProxyUpdateStatus : uint8
 {
+	/** The mesh has no render proxy, so nothing was sent to one. Some calls also report a failure this way. */
 	NoProxy,
+	/** Nothing was sent to the render proxy: nothing needed to change, or the request was cancelled. */
 	NoUpdate,
+	/** The render proxy has the change. */
 	Updated,
+	/** A newer request replaced this one before it was applied, so it applied nothing. */
+	Superseded,
 };
 
 enum class ERealtimeMeshBatchCreationFlags : uint8

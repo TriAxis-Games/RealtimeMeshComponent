@@ -22,6 +22,20 @@ using namespace RealtimeMesh;
 
 namespace RealtimeMesh
 {
+	namespace
+	{
+		// Poly group sections come from either stream; GetStreamRangesFromPolyGroups prefers the segments.
+		bool HasPolyGroupData(const FRealtimeMeshStreamSet& Streams)
+		{
+			return Streams.Contains(FRealtimeMeshStreams::PolyGroups) || Streams.Contains(FRealtimeMeshStreams::PolyGroupSegments);
+		}
+
+		bool IsPolyGroupDataKey(const FRealtimeMeshStreamKey& StreamKey)
+		{
+			return StreamKey == FRealtimeMeshStreams::PolyGroups || StreamKey == FRealtimeMeshStreams::PolyGroupSegments;
+		}
+	}
+
 	// -------- FRealtimeMeshBufferSetSimple --------
 
 	void FRealtimeMeshBufferSetSimple::SetPolyGroupSectionHandler(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshPolyGroupConfigHandler& NewHandler)
@@ -46,20 +60,46 @@ namespace RealtimeMesh
 		ProcessFunc(Streams);
 	}
 
+	void FRealtimeMeshBufferSetSimple::RefreshPolyGroupSectionsAfterEdit(FRealtimeMeshUpdateContext& UpdateContext, const TArray<FRealtimeMeshStreamKey>& EditedStreams, int32 NumVerticesBeforeEdit)
+	{
+		if (!bAutoCreateSectionsForPolygonGroups)
+		{
+			return;
+		}
+
+		const FRealtimeMeshStream* Positions = AsConst(Streams).Find(FRealtimeMeshStreams::Position);
+		const bool bVertexCountChanged = (Positions ? Positions->Num() : 0) != NumVerticesBeforeEdit;
+
+		bool bRefresh = false;
+		for (const FRealtimeMeshStreamKey& Key : EditedStreams)
+		{
+			bRefresh |= Key == FRealtimeMeshStreams::Triangles || IsPolyGroupDataKey(Key)
+				|| (Key == FRealtimeMeshStreams::Position && bVertexCountChanged);
+		}
+
+		if (bRefresh)
+		{
+			UpdatePolyGroupSections(UpdateContext, false);
+		}
+	}
+
 	void FRealtimeMeshBufferSetSimple::EditMeshData(FRealtimeMeshUpdateContext& UpdateContext, TFunctionRef<TSet<FRealtimeMeshStreamKey>(FRealtimeMeshStreamSet&)> EditFunc)
 	{
+		const FRealtimeMeshStream* PositionsBefore = AsConst(Streams).Find(FRealtimeMeshStreams::Position);
+		const int32 NumVerticesBefore = PositionsBefore ? PositionsBefore->Num() : 0;
+		TSharedPtr<const FRealtimeMeshStream> PositionsForPrevious = SharePositionsForPreviousPositions();
+
 		auto UpdatedStreams = EditFunc(Streams);
 
 		for (const auto& UpdatedStream : UpdatedStreams)
 		{
-			if (const auto* Stream = Streams.Find(UpdatedStream))
+			if (UpdatedStream == FRealtimeMeshStreams::PositionPrev && PositionsForPrevious.IsValid())
 			{
-				FRealtimeMeshStream StreamCopy(*Stream);
-				// EditMeshData is an in-place edit: the CPU stream storage is already updated
-				// above by EditFunc, so route through the fast attribute-update path. Eligible
-				// vertex streams on a Dynamic buffer set become in-place GPU updates; anything
-				// else (topology, count change, Static buffer set) falls back to a full update.
-				FRealtimeMeshBufferSet::FastUpdateStream(UpdateContext, MoveTemp(StreamCopy), FInt32Range::Empty());
+				continue; // TakePreviousPositions fills it below
+			}
+			if (Streams.Contains(UpdatedStream))
+			{
+				CommitStreamEdit(UpdateContext, UpdatedStream, FInt32Range::Empty());
 			}
 			else
 			{
@@ -68,24 +108,34 @@ namespace RealtimeMesh
 								  FText::FromString(UpdatedStream.ToString()), FText::FromName(Context->GetMeshName())));
 			}
 		}
+
+		if (PositionsForPrevious.IsValid() && UpdatedStreams.Contains(FRealtimeMeshStreams::Position))
+		{
+			FRealtimeMeshStream OldPositions;
+			TakeStream(MoveTemp(PositionsForPrevious), OldPositions);
+			TakePreviousPositions(UpdateContext, MoveTemp(OldPositions), true);
+		}
+
+		RefreshPolyGroupSectionsAfterEdit(UpdateContext, UpdatedStreams.Array(), NumVerticesBefore);
 	}
 
 	void FRealtimeMeshBufferSetSimple::EditMeshDataRanged(FRealtimeMeshUpdateContext& UpdateContext, TFunctionRef<TMap<FRealtimeMeshStreamKey, FInt32Range>(FRealtimeMeshStreamSet&)> EditFunc)
 	{
+		const FRealtimeMeshStream* PositionsBefore = AsConst(Streams).Find(FRealtimeMeshStreams::Position);
+		const int32 NumVerticesBefore = PositionsBefore ? PositionsBefore->Num() : 0;
+		TSharedPtr<const FRealtimeMeshStream> PositionsForPrevious = SharePositionsForPreviousPositions();
+
 		const TMap<FRealtimeMeshStreamKey, FInt32Range> UpdatedStreams = EditFunc(Streams);
 
 		for (const TPair<FRealtimeMeshStreamKey, FInt32Range>& Updated : UpdatedStreams)
 		{
-			if (const auto* Stream = Streams.Find(Updated.Key))
+			if (Updated.Key == FRealtimeMeshStreams::PositionPrev && PositionsForPrevious.IsValid())
 			{
-				// The in-place upload path (CanUpdateStreamInPlace/UpdateInPlace) requires a
-				// FULL-size stream: eligibility checks NumElements == GPUBuffer.Num(), and the
-				// copy reads/writes at absolute byte offset ElementOffset*Stride into both the
-				// source and the destination buffer. A range-sliced (smaller) copy would fail
-				// eligibility and force the slow reallocating fallback, so we still need a full
-				// copy here (Streams is persistent CPU storage and can't be moved out of).
-				FRealtimeMeshStream StreamCopy(*Stream);
-				FRealtimeMeshBufferSet::FastUpdateStream(UpdateContext, MoveTemp(StreamCopy), Updated.Value);
+				continue; // TakePreviousPositions fills it below
+			}
+			if (Streams.Contains(Updated.Key))
+			{
+				CommitStreamEdit(UpdateContext, Updated.Key, Updated.Value);
 			}
 			else
 			{
@@ -94,6 +144,17 @@ namespace RealtimeMesh
 								  FText::FromString(Updated.Key.ToString()), FText::FromName(Context->GetMeshName())));
 			}
 		}
+
+		if (PositionsForPrevious.IsValid() && UpdatedStreams.Contains(FRealtimeMeshStreams::Position))
+		{
+			FRealtimeMeshStream OldPositions;
+			TakeStream(MoveTemp(PositionsForPrevious), OldPositions);
+			TakePreviousPositions(UpdateContext, MoveTemp(OldPositions), true);
+		}
+
+		TArray<FRealtimeMeshStreamKey> EditedKeys;
+		UpdatedStreams.GetKeys(EditedKeys);
+		RefreshPolyGroupSectionsAfterEdit(UpdateContext, EditedKeys, NumVerticesBefore);
 	}
 
 	void FRealtimeMeshBufferSetSimple::CreateOrUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream)
@@ -105,17 +166,9 @@ namespace RealtimeMesh
 		{
 			const bool bShouldCreateSingularSection = ShouldCreateSingularSection();
 
-			if ((bShouldCreateSingularSection && IncomingKey == FRealtimeMeshStreams::Triangles) ||
-				(!bShouldCreateSingularSection && (IncomingKey == FRealtimeMeshStreams::Triangles ||
-					IncomingKey == FRealtimeMeshStreams::PolyGroups)))
+			if (IncomingKey == FRealtimeMeshStreams::Triangles || (!bShouldCreateSingularSection && IsPolyGroupDataKey(IncomingKey)))
 			{
 				UpdatePolyGroupSections(UpdateContext, false);
-			}
-			else if ((bShouldCreateSingularSection && IncomingKey == FRealtimeMeshStreams::DepthOnlyTriangles) ||
-				(!bShouldCreateSingularSection && (IncomingKey == FRealtimeMeshStreams::DepthOnlyPolyGroups ||
-					IncomingKey == FRealtimeMeshStreams::PolyGroups)))
-			{
-				UpdatePolyGroupSections(UpdateContext, true);
 			}
 		}
 	}
@@ -123,20 +176,11 @@ namespace RealtimeMesh
 	void FRealtimeMeshBufferSetSimple::SetAllStreams(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStreamSet&& InStreams)
 	{
 		bool bWantsPolyGroupUpdate = false;
-		bool bWantsDepthOnlyPolyGroupUpdate = false;
 		if (bAutoCreateSectionsForPolygonGroups)
 		{
-			if (InStreams.Contains(FRealtimeMeshStreams::PolyGroups) ||
-				InStreams.Contains(FRealtimeMeshStreams::PolyGroupSegments) ||
-				InStreams.Contains(FRealtimeMeshStreams::Triangles))
+			if (HasPolyGroupData(InStreams) || InStreams.Contains(FRealtimeMeshStreams::Triangles))
 			{
 				bWantsPolyGroupUpdate = true;
-			}
-			if (InStreams.Contains(FRealtimeMeshStreams::DepthOnlyPolyGroups) ||
-				InStreams.Contains(FRealtimeMeshStreams::DepthOnlyPolyGroupSegments) ||
-				InStreams.Contains(FRealtimeMeshStreams::DepthOnlyTriangles))
-			{
-				bWantsDepthOnlyPolyGroupUpdate = true;
 			}
 		}
 
@@ -148,10 +192,6 @@ namespace RealtimeMesh
 		if (bWantsPolyGroupUpdate)
 		{
 			UpdatePolyGroupSections(UpdateContext, false);
-		}
-		else if (bWantsDepthOnlyPolyGroupUpdate)
-		{
-			UpdatePolyGroupSections(UpdateContext, true);
 		}
 	}
 
@@ -166,6 +206,25 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSetSimple::UpdatePolyGroupSections(FRealtimeMeshUpdateContext& UpdateContext, bool bUpdateDepthOnly)
 	{
+		// Sections draw the triangles: depth-only streams are stored data and never decide a section's range.
+		if (bUpdateDepthOnly)
+		{
+			return;
+		}
+
+		// Data without poly groups collapses back to the single poly-group-0 section.
+		if (!HasPolyGroupData(Streams))
+		{
+			const FRealtimeMeshSectionKey SingularKey = GetPolyGroupSectionKey(0);
+			for (const FRealtimeMeshSectionKey& SectionKey : GetSectionKeys(UpdateContext))
+			{
+				if (SectionKey.IsPolyGroupKey() && SectionKey != SingularKey)
+				{
+					RemoveSection(UpdateContext, SectionKey);
+				}
+			}
+		}
+
 		if (ShouldCreateSingularSection())
 		{
 			const FRealtimeMeshSectionKey PolyGroupKey = GetPolyGroupSectionKey(0);
@@ -185,15 +244,15 @@ namespace RealtimeMesh
 		}
 		else
 		{
-			auto Result = bUpdateDepthOnly
-				? RealtimeMeshAlgo::GetStreamRangesFromPolyGroupsDepthOnly(Streams)
-				: RealtimeMeshAlgo::GetStreamRangesFromPolyGroups(Streams);
+			auto Result = RealtimeMeshAlgo::GetStreamRangesFromPolyGroups(Streams);
 
 			if (Result)
 			{
+				TSet<FRealtimeMeshSectionKey> LivePolyGroupSections;
 				for (const auto Range : Result.GetValue())
 				{
 					const FRealtimeMeshSectionKey PolyGroupKey = GetPolyGroupSectionKey(Range.Key);
+					LivePolyGroupSections.Add(PolyGroupKey);
 
 					if (const auto Section = GetSectionAs<FRealtimeMeshSectionManaged>(UpdateContext, PolyGroupKey))
 					{
@@ -212,7 +271,9 @@ namespace RealtimeMesh
 				{
 					check(Sections.Contains(SectionKey));
 					const auto& Section = *Sections.Find(SectionKey);
-					if (Section->GetKey(UpdateContext).IsPolyGroupKey() && (Section->GetStreamRange(UpdateContext).Vertices.IsEmpty() || Section->GetStreamRange(UpdateContext).Indices.IsEmpty()))
+					// A poly group missing from the data loses its section.
+					const bool bStale = !LivePolyGroupSections.Contains(SectionKey);
+					if (Section->GetKey(UpdateContext).IsPolyGroupKey() && (bStale || Section->GetStreamRange(UpdateContext).Vertices.IsEmpty() || Section->GetStreamRange(UpdateContext).Indices.IsEmpty()))
 					{
 						RemoveSection(UpdateContext, SectionKey);
 					}
@@ -228,76 +289,108 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshBufferSetSimple::ShouldCreateSingularSection() const
 	{
-		return !Streams.Contains(FRealtimeMeshStreams::PolyGroups) && !Streams.Contains(FRealtimeMeshStreams::DepthOnlyPolyGroups) &&
+		return !HasPolyGroupData(Streams) &&
 			(Sections.Num() == 0 || (Sections.Num() == 1 && Sections.Contains(GetPolyGroupSectionKey(0))));
 	}
 
 
 	// -------- FRealtimeMeshSimple --------
 
-	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey,
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey,
 		const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 	{
 		FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-		UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(SectionGroupKey, [SectionGroupKey, InConfig](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
+		UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(BufferSetKey, [BufferSetKey, InConfig](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
 		{
-			LOD.CreateOrUpdateSectionGroup(UpdateContext, SectionGroupKey, InConfig);
+			LOD.CreateOrUpdateBufferSet(UpdateContext, BufferSetKey, InConfig);
 		});
 
-		UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-			[bShouldAutoCreateSectionsForPolyGroups](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup)
+		UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+			[bShouldAutoCreateSectionsForPolyGroups](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet)
 		{
-			SectionGroup.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bShouldAutoCreateSectionsForPolyGroups);
+			BufferSet.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bShouldAutoCreateSectionsForPolyGroups);
 		});
 
 		return UpdateBuilder.Commit(this->AsShared());
 	}
 
-	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, FRealtimeMeshStreamSet&& MeshData,
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData,
 		const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 	{
 		FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-		UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(SectionGroupKey, [SectionGroupKey, InConfig](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
+		UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(BufferSetKey, [BufferSetKey, InConfig](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
 		{
-			LOD.CreateOrUpdateSectionGroup(UpdateContext, SectionGroupKey, InConfig);
+			LOD.CreateOrUpdateBufferSet(UpdateContext, BufferSetKey, InConfig);
 		});
 
-		UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-			[bShouldAutoCreateSectionsForPolyGroups, MeshData = MoveTemp(MeshData)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup) mutable
+		UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+			[bShouldAutoCreateSectionsForPolyGroups, MeshData = MoveTemp(MeshData)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet) mutable
 		{
-			SectionGroup.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bShouldAutoCreateSectionsForPolyGroups);
-			SectionGroup.SetAllStreams(UpdateContext, MoveTemp(MeshData));
+			BufferSet.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bShouldAutoCreateSectionsForPolyGroups);
+			BufferSet.SetAllStreams(UpdateContext, MoveTemp(MeshData));
 		});
 
 		return UpdateBuilder.Commit(this->AsShared());
 	}
 
-	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshStreamSet& MeshData,
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData,
 		const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 	{
 		FRealtimeMeshStreamSet MeshDataCopy(MeshData);
-		return CreateSectionGroup(SectionGroupKey, MoveTemp(MeshDataCopy), InConfig, bShouldAutoCreateSectionsForPolyGroups);
+		return CreateBufferSet(BufferSetKey, MoveTemp(MeshDataCopy), InConfig, bShouldAutoCreateSectionsForPolyGroups);
 	}
 
-	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::UpdateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, FRealtimeMeshStreamSet&& MeshData)
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData)
 	{
 		FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-		UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-			[MeshData = MoveTemp(MeshData)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup) mutable
+		UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+			[MeshData = MoveTemp(MeshData)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet) mutable
 		{
-			SectionGroup.SetAllStreams(UpdateContext, MoveTemp(MeshData));
+			BufferSet.SetAllStreams(UpdateContext, MoveTemp(MeshData));
 		});
 
 		return UpdateBuilder.Commit(this->AsShared());
 	}
 
-	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::UpdateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshStreamSet& MeshData)
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData)
 	{
 		FRealtimeMeshStreamSet Copy(MeshData);
-		return UpdateSectionGroup(SectionGroupKey, MoveTemp(Copy));
+		return UpdateBufferSet(BufferSetKey, MoveTemp(Copy));
+	}
+
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData,
+		const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
+	{
+		FRealtimeMeshUpdateBuilder UpdateBuilder;
+
+		// Both tasks run in one update under the write lock, so the existence check and the write can't be split.
+		UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(BufferSetKey,
+			[BufferSetKey, InConfig, bShouldAutoCreateSectionsForPolyGroups](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
+		{
+			if (!LOD.GetBufferSet(UpdateContext, BufferSetKey).IsValid())
+			{
+				LOD.CreateOrUpdateBufferSet(UpdateContext, BufferSetKey, InConfig);
+				LOD.GetBufferSetAs<FRealtimeMeshBufferSetSimple>(UpdateContext, BufferSetKey)->SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bShouldAutoCreateSectionsForPolyGroups);
+			}
+		});
+
+		UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+			[MeshData = MoveTemp(MeshData)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet) mutable
+		{
+			BufferSet.SetAllStreams(UpdateContext, MoveTemp(MeshData));
+		});
+
+		return UpdateBuilder.Commit(this->AsShared());
+	}
+
+	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshSimple::CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData,
+		const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
+	{
+		FRealtimeMeshStreamSet Copy(MeshData);
+		return CreateOrUpdateBufferSet(BufferSetKey, MoveTemp(Copy), InConfig, bShouldAutoCreateSectionsForPolyGroups);
 	}
 }
 
@@ -326,130 +419,126 @@ URealtimeMeshSimple* URealtimeMeshSimple::InitializeRealtimeMeshSimple(URealtime
 	return nullptr;
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey,
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey,
 	const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 {
-	return GetMeshAs<FRealtimeMeshSimple>()->CreateSectionGroup(SectionGroupKey, InConfig, bShouldAutoCreateSectionsForPolyGroups);
+	return GetMeshAs<FRealtimeMeshSimple>()->CreateBufferSet(BufferSetKey, InConfig, bShouldAutoCreateSectionsForPolyGroups);
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, FRealtimeMeshStreamSet&& MeshData,
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData,
 	const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 {
-	return GetMeshAs<FRealtimeMeshSimple>()->CreateSectionGroup(SectionGroupKey, MoveTemp(MeshData), InConfig, bShouldAutoCreateSectionsForPolyGroups);
+	return GetMeshAs<FRealtimeMeshSimple>()->CreateBufferSet(BufferSetKey, MoveTemp(MeshData), InConfig, bShouldAutoCreateSectionsForPolyGroups);
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshStreamSet& MeshData,
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData,
 	const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 {
-	return GetMeshAs<FRealtimeMeshSimple>()->CreateSectionGroup(SectionGroupKey, MeshData, InConfig, bShouldAutoCreateSectionsForPolyGroups);
+	return GetMeshAs<FRealtimeMeshSimple>()->CreateBufferSet(BufferSetKey, MeshData, InConfig, bShouldAutoCreateSectionsForPolyGroups);
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, FRealtimeMeshStreamSet&& MeshData)
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData)
 {
-	return GetMeshAs<FRealtimeMeshSimple>()->UpdateSectionGroup(SectionGroupKey, MoveTemp(MeshData));
+	return GetMeshAs<FRealtimeMeshSimple>()->UpdateBufferSet(BufferSetKey, MoveTemp(MeshData));
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshStreamSet& MeshData)
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData)
 {
-	return GetMeshAs<FRealtimeMeshSimple>()->UpdateSectionGroup(SectionGroupKey, MeshData);
+	return GetMeshAs<FRealtimeMeshSimple>()->UpdateBufferSet(BufferSetKey, MeshData);
 }
 
-TSharedPtr<FRealtimeMeshBufferSetSimple> URealtimeMeshSimple::GetBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, FRealtimeMeshStreamSet&& MeshData,
+	const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
 {
-	// WARNING: The returned shared pointer is extracted while the accessor read-lock is held, but the
-	// lock is released when this function returns. Dereferencing or mutating the buffer set after return
-	// races with concurrent mesh updates. Callers must only touch the result on the game thread and treat
-	// it as short-lived. For a lock-safe alternative, prefer ProcessSectionGroup() (below), which invokes
-	// your callback with the buffer set while the accessor lock is still held; also see
-	// ProcessMesh()/EditMeshInPlace() which keep work inside the lock scope.
-	// (API-L14: return type is public API; a weak-ptr change would break existing callers — left as-is.)
+	return GetMeshAs<FRealtimeMeshSimple>()->CreateOrUpdateBufferSet(BufferSetKey, MoveTemp(MeshData), InConfig, bShouldAutoCreateSectionsForPolyGroups);
+}
+
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamSet& MeshData,
+	const FRealtimeMeshBufferSetConfig& InConfig, bool bShouldAutoCreateSectionsForPolyGroups)
+{
+	return GetMeshAs<FRealtimeMeshSimple>()->CreateOrUpdateBufferSet(BufferSetKey, MeshData, InConfig, bShouldAutoCreateSectionsForPolyGroups);
+}
+
+TSharedPtr<FRealtimeMeshBufferSetSimple> URealtimeMeshSimple::GetBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey) const
+{
+	// WARNING: the lock is released on return, so using the result races with mesh updates. Use it only
+	// briefly on the game thread, or prefer ProcessBufferSet()/ProcessMesh()/EditMeshInPlace().
 	FRealtimeMeshAccessor Accessor;
 
-	TSharedPtr<FRealtimeMeshBufferSetSimple> FoundSectionGroup;
+	TSharedPtr<FRealtimeMeshBufferSetSimple> FoundBufferSet;
 
-	Accessor.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&FoundSectionGroup](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& SectionGroup)
+	Accessor.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&FoundBufferSet](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		FoundSectionGroup = StaticCastSharedRef<FRealtimeMeshBufferSetSimple, FRealtimeMeshBufferSet>(const_cast<FRealtimeMeshBufferSetSimple&>(SectionGroup).AsShared());
+		FoundBufferSet = StaticCastSharedRef<FRealtimeMeshBufferSetSimple, FRealtimeMeshBufferSet>(const_cast<FRealtimeMeshBufferSetSimple&>(BufferSet).AsShared());
 	});
 
 	Accessor.Execute(GetMeshData());
 
-	return FoundSectionGroup;
+	return FoundBufferSet;
 }
 
-void URealtimeMeshSimple::ProcessBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, TFunctionRef<void(const FRealtimeMeshBufferSetSimple&)> ProcessFunc) const
-{
-	// Lock-safe counterpart to GetSectionGroup(): ProcessFunc is invoked with the buffer set while the
-	// accessor read-lock/lock-context is still held, so the reference passed to it never escapes the lock
-	// scope. If the requested section group does not exist, the accessor task simply never runs and
-	// ProcessFunc is not called.
-	FRealtimeMeshAccessor Accessor;
-
-	Accessor.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&ProcessFunc](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& SectionGroup)
-	{
-		ProcessFunc(SectionGroup);
-	});
-
-	Accessor.Execute(GetMeshData());
-}
-
-void URealtimeMeshSimple::ProcessMesh(const FRealtimeMeshBufferSetKey& SectionGroupKey, const TFunctionRef<void(const FRealtimeMeshStreamSet&)>& ProcessFunc) const
+void URealtimeMeshSimple::ProcessBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, TFunctionRef<void(const FRealtimeMeshBufferSetSimple&)> ProcessFunc) const
 {
 	FRealtimeMeshAccessor Accessor;
 
-	Accessor.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&ProcessFunc](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& SectionGroup)
+	Accessor.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&ProcessFunc](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		SectionGroup.ProcessMeshData(LockContext, ProcessFunc);
+		ProcessFunc(BufferSet);
 	});
 
 	Accessor.Execute(GetMeshData());
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::EditMeshInPlace(const FRealtimeMeshBufferSetKey& SectionGroupKey, const TFunctionRef<TSet<FRealtimeMeshStreamKey>(FRealtimeMeshStreamSet&)>& EditFunc)
+void URealtimeMeshSimple::ProcessMesh(const FRealtimeMeshBufferSetKey& BufferSetKey, const TFunctionRef<void(const FRealtimeMeshStreamSet&)>& ProcessFunc) const
+{
+	FRealtimeMeshAccessor Accessor;
+
+	Accessor.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&ProcessFunc](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& BufferSet)
+	{
+		BufferSet.ProcessMeshData(LockContext, ProcessFunc);
+	});
+
+	Accessor.Execute(GetMeshData());
+}
+
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::EditMeshInPlace(const FRealtimeMeshBufferSetKey& BufferSetKey, const TFunctionRef<TSet<FRealtimeMeshStreamKey>(FRealtimeMeshStreamSet&)>& EditFunc)
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-	UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&EditFunc](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup)
+	UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&EditFunc](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		SectionGroup.EditMeshData(UpdateContext, EditFunc);
+		BufferSet.EditMeshData(UpdateContext, EditFunc);
 	});
 
 	return UpdateBuilder.Commit(GetMeshData());
 }
 
-// ReSharper disable once CppMemberFunctionMayBeConst
-TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::EditMeshInPlaceRanged(const FRealtimeMeshBufferSetKey& SectionGroupKey, const TFunctionRef<TMap<FRealtimeMeshStreamKey, FInt32Range>(FRealtimeMeshStreamSet&)>& EditFunc)
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshSimple::EditMeshInPlaceRanged(const FRealtimeMeshBufferSetKey& BufferSetKey, const TFunctionRef<TMap<FRealtimeMeshStreamKey, FInt32Range>(FRealtimeMeshStreamSet&)>& EditFunc)
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-	UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&EditFunc](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup)
+	UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&EditFunc](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		SectionGroup.EditMeshDataRanged(UpdateContext, EditFunc);
+		BufferSet.EditMeshDataRanged(UpdateContext, EditFunc);
 	});
 
 	return UpdateBuilder.Commit(GetMeshData());
 }
 
-void URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, URealtimeMeshStreamSet* MeshData, const FRealtimeMeshManagedCompletionCallback& OnComplete)
+void URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, URealtimeMeshStreamSet* MeshData, const FRealtimeMeshManagedCompletionCallback& OnComplete)
 {
 	if (!IsValid(MeshData))
 	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("CreateBufferSet on %s: MeshData is null, so buffer set %s was not created."), *GetPathName(), *BufferSetKey.ToString());
 		(void)OnComplete.ExecuteIfBound(ERealtimeMeshProxyUpdateStatus::NoUpdate);
 		return;
 	}
-	// MeshData is guaranteed valid past the early-out, so no null/empty-key fallback branch is needed.
-	TFuture<ERealtimeMeshProxyUpdateStatus> Continuation = CreateBufferSet(SectionGroupKey, MeshData->GetStreamSet());
+	TFuture<ERealtimeMeshProxyUpdateStatus> Continuation = CreateBufferSet(BufferSetKey, MeshData->GetStreamSet());
 	Continuation.Next([OnComplete](ERealtimeMeshProxyUpdateStatus Status)
 	{
 		ensure(IsInGameThread());
@@ -460,28 +549,30 @@ void URealtimeMeshSimple::CreateBufferSet(const FRealtimeMeshBufferSetKey& Secti
 FRealtimeMeshBufferSetKey URealtimeMeshSimple::CreateBufferSetUnique(const FRealtimeMeshLODKey& LODKey, URealtimeMeshStreamSet* MeshData,
                                                                            const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
 {
-	const FRealtimeMeshBufferSetKey SectionGroupKey = FRealtimeMeshBufferSetKey::CreateUnique(LODKey);
-	CreateSectionGroup(SectionGroupKey, MeshData, CompletionCallback);
-	return SectionGroupKey;
+	// A mesh loaded from an earlier run can hold a slot CreateUnique gives out again.
+	FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::CreateUnique(LODKey);
+	while (HasBufferSet(BufferSetKey))
+	{
+		BufferSetKey = FRealtimeMeshBufferSetKey::CreateUnique(LODKey);
+	}
+	CreateBufferSet(BufferSetKey, MeshData, CompletionCallback);
+	return BufferSetKey;
 }
 
-void URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& SectionGroupKey, URealtimeMeshStreamSet* MeshData,
+void URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, URealtimeMeshStreamSet* MeshData,
                                              const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
 {
-	// NOTE (IDIOM-009): the null-MeshData handling here (fall through to an
-	// FEditorScriptExecutionGuard-wrapped callback) intentionally differs from
-	// CreateSectionGroup's early-out above. Normalizing either side would change
-	// observable BP behavior (guard/log differences), so the divergence is
-	// intentional-as-shipped.
+	// Null-MeshData handling intentionally differs from CreateBufferSet; changing either would alter BP behavior.
 	if (MeshData)
 	{
-		UpdateBufferSet(SectionGroupKey, MeshData->GetStreamSet()).Next([CompletionCallback](ERealtimeMeshProxyUpdateStatus Status)
+		UpdateBufferSet(BufferSetKey, MeshData->GetStreamSet()).Next([CompletionCallback](ERealtimeMeshProxyUpdateStatus Status)
 		{
 			(void)CompletionCallback.ExecuteIfBound(Status);
 		});
 	}
 	else
 	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("UpdateBufferSet on %s: MeshData is null, so buffer set %s was not updated."), *GetPathName(), *BufferSetKey.ToString());
 		FEditorScriptExecutionGuard ScriptGuard;
 		if (CompletionCallback.IsBound())
 		{
@@ -490,28 +581,44 @@ void URealtimeMeshSimple::UpdateBufferSet(const FRealtimeMeshBufferSetKey& Secti
 	}
 }
 
-void URealtimeMeshSimple::SetShouldAutoCreateSectionsForPolyGroups(const FRealtimeMeshBufferSetKey& SectionGroupKey, bool bNewValue)
+void URealtimeMeshSimple::CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, URealtimeMeshStreamSet* MeshData, const FRealtimeMeshBufferSetConfig& Config,
+	const FRealtimeMeshManagedCompletionCallback& OnComplete)
+{
+	if (!IsValid(MeshData))
+	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("CreateOrUpdateBufferSet on %s: MeshData is null, so buffer set %s was not changed."), *GetPathName(), *BufferSetKey.ToString());
+		(void)OnComplete.ExecuteIfBound(ERealtimeMeshProxyUpdateStatus::NoUpdate);
+		return;
+	}
+	CreateOrUpdateBufferSet(BufferSetKey, MeshData->GetStreamSet(), Config).Next([OnComplete](ERealtimeMeshProxyUpdateStatus Status)
+	{
+		ensure(IsInGameThread());
+		(void)OnComplete.ExecuteIfBound(Status);
+	});
+}
+
+void URealtimeMeshSimple::SetShouldAutoCreateSectionsForPolyGroups(const FRealtimeMeshBufferSetKey& BufferSetKey, bool bNewValue)
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-	UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&bNewValue](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& SectionGroup)
+	UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&bNewValue](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		SectionGroup.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bNewValue);
+		BufferSet.SetShouldAutoCreateSectionsForPolyGroups(UpdateContext, bNewValue);
 	});
 
 	UpdateBuilder.Commit(GetMeshData());
 }
 
-bool URealtimeMeshSimple::ShouldAutoCreateSectionsForPolygonGroups(const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+bool URealtimeMeshSimple::ShouldAutoCreateSectionsForPolyGroups(const FRealtimeMeshBufferSetKey& BufferSetKey) const
 {
 	bool bShouldAutoCreateSections = true;
 
 	FRealtimeMeshAccessor Accessor;
-	Accessor.AddSectionGroupTask<FRealtimeMeshBufferSetSimple>(SectionGroupKey,
-	[&bShouldAutoCreateSections](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& SectionGroup)
+	Accessor.AddBufferSetTask<FRealtimeMeshBufferSetSimple>(BufferSetKey,
+	[&bShouldAutoCreateSections](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetSimple& BufferSet)
 	{
-		bShouldAutoCreateSections = SectionGroup.ShouldAutoCreateSectionsForPolygonGroups(LockContext);
+		bShouldAutoCreateSections = BufferSet.ShouldAutoCreateSectionsForPolyGroups(LockContext);
 	});
 	Accessor.Execute(GetMeshData());
 
@@ -521,7 +628,7 @@ bool URealtimeMeshSimple::ShouldAutoCreateSectionsForPolygonGroups(const FRealti
 
 #undef LOCTEXT_NAMESPACE
 
-// --- Deprecated SectionGroup-terminology UFUNCTION shims (see the *BufferSet forms) ---
+// Deprecated SectionGroup-named UFUNCTION shims
 
 void URealtimeMeshSimple::CreateSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, URealtimeMeshStreamSet* MeshData, const FRealtimeMeshManagedCompletionCallback& OnComplete)
 {

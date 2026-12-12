@@ -9,14 +9,14 @@ using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_Collision::ARealtimeMeshExample_Simple_Collision()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_Collision",
 		"URealtimeMeshSimple: simple (analytic box) vs complex (per-triangle) collision. Toggle CollisionMode.");
 }
 
-void ARealtimeMeshExample_Simple_Collision::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_Collision::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	if (CollisionMode == ERealtimeMeshExampleCollisionMode::Simple)
 	{
 		BuildSimpleCollision();
@@ -43,9 +43,9 @@ void ARealtimeMeshExample_Simple_Collision::BuildSimpleCollision()
 		RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(LODKey, FName("Floor")), FloorStreamSet);
 	}
 
-	// Give it a matching analytic box collision shape — much cheaper than per-triangle collision.
-	// NOTE: AppendBoxMesh takes half-extents (radius), but FRealtimeMeshCollisionBox::Extents are
-	// FULL dimensions (they map straight to FKBoxElem.X/Y/Z), so the collision extents are 2x the radius.
+	// A matching box collision shape, much cheaper than per-triangle collision.
+	// Note: AppendBoxMesh takes half-extents, but FRealtimeMeshCollisionBox::Extents are full
+	// dimensions (they map to FKBoxElem.X/Y/Z), so the collision extents are 2x the radius.
 	{
 		FRealtimeMeshSimpleGeometry SimpleGeometry;
 		FRealtimeMeshCollisionBox CollisionBox;
@@ -102,53 +102,41 @@ void ARealtimeMeshExample_Simple_Collision::BuildComplexCollision()
 		Builder.AddTriangle(V0, V2, V3);
 	};
 
+	// Each step is a box: its top, and four sides from the step below up to its top.
 	for (int32 StepIndex = 0; StepIndex < NumSteps; ++StepIndex)
 	{
-		const float CurrentWidth = BaseWidth - (StepIndex * StepWidthReduction);
-		const float CurrentHeight = StepIndex * StepHeight;
-		const float NextWidth = BaseWidth - ((StepIndex + 1) * StepWidthReduction);
-		const float NextHeight = (StepIndex + 1) * StepHeight;
+		const float Width = BaseWidth - (StepIndex * StepWidthReduction);
+		const float Bottom = StepIndex * StepHeight;
+		const float Top = Bottom + StepHeight;
+		const float H = Width / 2.0f;
 
 		const float ColorLerp = static_cast<float>(StepIndex) / static_cast<float>(NumSteps - 1);
 		const FColor StepColor(static_cast<uint8>(255 * (1.0f - ColorLerp)), 100, static_cast<uint8>(255 * ColorLerp), 255);
 
-		const float Top = CurrentHeight + StepHeight;
-		const float HC = CurrentWidth / 2.0f;
-		const float HN = NextWidth / 2.0f;
-
-		// Top surface of the current step.
-		AddQuad(FVector3f(-HC, -HC, Top), FVector3f(HC, -HC, Top), FVector3f(HC, HC, Top), FVector3f(-HC, HC, Top),
-			FVector3f(0, 0, 1), FVector3f(1, 0, 0), StepColor);
-
-		if (StepIndex < NumSteps - 1)
-		{
-			// Front, left, right, back risers up to the next step.
-			AddQuad(FVector3f(-HN, HN, Top), FVector3f(HN, HN, Top), FVector3f(HN, HN, NextHeight), FVector3f(-HN, HN, NextHeight),
-				FVector3f(0, 1, 0), FVector3f(1, 0, 0), StepColor);
-			AddQuad(FVector3f(-HN, -HN, Top), FVector3f(-HN, HN, Top), FVector3f(-HN, HN, NextHeight), FVector3f(-HN, -HN, NextHeight),
-				FVector3f(-1, 0, 0), FVector3f(0, 1, 0), StepColor);
-			AddQuad(FVector3f(HN, HN, Top), FVector3f(HN, -HN, Top), FVector3f(HN, -HN, NextHeight), FVector3f(HN, HN, NextHeight),
-				FVector3f(1, 0, 0), FVector3f(0, -1, 0), StepColor);
-			AddQuad(FVector3f(HN, -HN, Top), FVector3f(-HN, -HN, Top), FVector3f(-HN, -HN, NextHeight), FVector3f(HN, -HN, NextHeight),
-				FVector3f(0, -1, 0), FVector3f(-1, 0, 0), StepColor);
-		}
+		AddQuad(FVector3f(-H, -H, Top), FVector3f(-H, H, Top), FVector3f(H, H, Top), FVector3f(H, -H, Top),
+			FVector3f(0, 0, 1), FVector3f(0, 1, 0), StepColor);
+		AddQuad(FVector3f(-H, H, Bottom), FVector3f(H, H, Bottom), FVector3f(H, H, Top), FVector3f(-H, H, Top),
+			FVector3f(0, 1, 0), FVector3f(1, 0, 0), StepColor);
+		AddQuad(FVector3f(-H, -H, Bottom), FVector3f(-H, H, Bottom), FVector3f(-H, H, Top), FVector3f(-H, -H, Top),
+			FVector3f(-1, 0, 0), FVector3f(0, 1, 0), StepColor);
+		AddQuad(FVector3f(H, H, Bottom), FVector3f(H, -H, Bottom), FVector3f(H, -H, Top), FVector3f(H, H, Top),
+			FVector3f(1, 0, 0), FVector3f(0, -1, 0), StepColor);
+		AddQuad(FVector3f(H, -H, Bottom), FVector3f(-H, -H, Bottom), FVector3f(-H, -H, Top), FVector3f(H, -H, Top),
+			FVector3f(0, -1, 0), FVector3f(-1, 0, 0), StepColor);
 	}
 
-	// Bottom face (reversed winding so it faces down).
+	// Bottom face, facing down.
 	{
 		const float HB = BaseWidth / 2.0f;
-		const FColor BottomColor = FColor::Red;
-		const FVector3f Normal(0, 0, -1);
-		const FVector3f Tangent(1, 0, 0);
-		const int32 V0 = Builder.AddVertex(FVector3f(-HB, -HB, 0.0f)).SetNormalAndTangent(Normal, Tangent).SetColor(BottomColor).SetTexCoord(FVector2f(0, 0));
-		const int32 V1 = Builder.AddVertex(FVector3f(HB, -HB, 0.0f)).SetNormalAndTangent(Normal, Tangent).SetColor(BottomColor).SetTexCoord(FVector2f(1, 0));
-		const int32 V2 = Builder.AddVertex(FVector3f(HB, HB, 0.0f)).SetNormalAndTangent(Normal, Tangent).SetColor(BottomColor).SetTexCoord(FVector2f(1, 1));
-		const int32 V3 = Builder.AddVertex(FVector3f(-HB, HB, 0.0f)).SetNormalAndTangent(Normal, Tangent).SetColor(BottomColor).SetTexCoord(FVector2f(0, 1));
-		Builder.AddTriangle(V0, V2, V1);
-		Builder.AddTriangle(V0, V3, V2);
+		AddQuad(FVector3f(-HB, -HB, 0.0f), FVector3f(HB, -HB, 0.0f), FVector3f(HB, HB, 0.0f), FVector3f(-HB, HB, 0.0f),
+			FVector3f(0, 0, -1), FVector3f(1, 0, 0), FColor::Red);
 	}
 
 	const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(LODKey, FName("SteppedPlatform"));
-	RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-	RealtimeMesh->UpdateSectionConfig(FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0), FRealtimeMeshSectionConfig(0));
+	RealtimeMesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet));
+
+	// Complex collision only uses the triangles of sections that opt in. This keeps the section's
+	// material slot (0) and turns its collision on.
+	const FRealtimeMeshSectionKey SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0);
+	RealtimeMesh->UpdateSectionConfig(SectionKey, FRealtimeMeshSectionConfig(0), /*bShouldCreateCollision=*/ true);
 }

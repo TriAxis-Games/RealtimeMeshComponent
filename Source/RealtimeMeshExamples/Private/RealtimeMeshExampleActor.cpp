@@ -1,15 +1,16 @@
 // Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "RealtimeMeshExampleActor.h"
+#include "RealtimeMeshExamples.h"
 #include "RealtimeMeshComponent.h"
 #include "RealtimeMesh.h"
-
-DEFINE_LOG_CATEGORY_STATIC(LogRealtimeMeshExamples, Log, All);
+#include "Data/RealtimeMeshData.h"
+#include "Data/RealtimeMeshLOD.h"
+#include "Data/RealtimeMeshUpdateBuilder.h"
 
 ARealtimeMeshExampleActor::ARealtimeMeshExampleActor()
 {
-	// Most examples build once in OnConstruction and never tick. The few animated
-	// examples opt back into ticking in their own constructors.
+	// Most examples never tick; the animated ones opt back in in their own constructors.
 	PrimaryActorTick.bCanEverTick = false;
 }
 
@@ -24,9 +25,20 @@ void ARealtimeMeshExampleActor::VerifyMeshBuilt() const
 		return;
 	}
 
-	const FBoxSphereBounds Bounds = Mesh->GetLocalBounds();
-	if (!ensureMsgf(Bounds.SphereRadius > 0.0f, TEXT("%s: mesh built with degenerate bounds"), *GetName()))
+	// GetLocalBounds() reports a unit sphere for an empty mesh, so look for actual geometry.
+	bool bHasGeometry = false;
 	{
-		UE_LOG(LogRealtimeMeshExamples, Warning, TEXT("%s built a mesh with degenerate bounds"), *GetName());
+		const RealtimeMesh::FRealtimeMeshRef MeshData = Mesh->GetMesh();
+		RealtimeMesh::FRealtimeMeshAccessContext Context(MeshData);
+		MeshData->ProcessLODs(Context, [&](const RealtimeMesh::FRealtimeMeshLOD& LOD)
+		{
+			bHasGeometry |= LOD.GetBufferSetKeys(Context).Num() > 0;
+		});
+		const TOptional<FBoxSphereBounds3f> Bounds = MeshData->GetLocalBounds(Context);
+		bHasGeometry &= Bounds.IsSet() && Bounds->SphereRadius > 0.0f;
+	}
+	if (!ensureMsgf(bHasGeometry, TEXT("%s: mesh has no geometry"), *GetName()))
+	{
+		UE_LOG(LogRealtimeMeshExamples, Warning, TEXT("%s built a mesh with no geometry"), *GetName());
 	}
 }

@@ -1,8 +1,7 @@
 // Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 //
-// Provider implementation of the RealtimeMesh Simple soft-linkage contract
-// (Contracts/RealtimeMeshSimpleContract_v1.h). Consumers copy that header and
-// talk to this implementation through IModularFeatures — no link dependency.
+// Provider for the RealtimeMesh Simple soft-linkage contract (RealtimeMeshSimpleContract_v1.h).
+// Consumers reach it through IModularFeatures with no link dependency.
 
 #include "Contracts/RealtimeMeshSimpleContract_v1.h"
 
@@ -20,12 +19,10 @@ namespace RealtimeMesh::ContractsPrivate
 {
 	namespace TA = TriAxis::RealtimeMesh;
 
-	// Deterministic group-id -> key mapping: no per-mesh registry to keep, and a
-	// stale id simply names a group that no longer exists (ops return false).
-	FRealtimeMeshBufferSetKey MakeGroupKey(int32 GroupId)
-	{
-		return FRealtimeMeshBufferSetKey::Create(0, FName(*FString::Printf(TEXT("TriAxisSimpleContract_%d"), GroupId)));
-	}
+	// Contract groups take slots from the top half of the slot range, which hand-picked slots
+	// don't reach, and skip any slot already in use on the mesh, so a group never replaces a
+	// buffer set the contract didn't create.
+	constexpr int32 FirstContractSlot = 1 << 30;
 
 	// Maps a portable datum enum to the real one. A switch (not a cast) so a
 	// future reorder on either side breaks loudly here instead of corrupting data.
@@ -48,28 +45,22 @@ namespace RealtimeMesh::ContractsPrivate
 		}
 	}
 
-	// A stream format is acceptable if it IS one of the semantic's native element
-	// types or the conversion registry can convert it to the canonical one.
-	bool IsElementTypeUsable(const FRealtimeMeshElementType& UserType, const FRealtimeMeshElementType& CanonicalType,
-		std::initializer_list<FRealtimeMeshElementType> NativeTypes)
+	// Null for a semantic from a newer contract copy.
+	const FRealtimeMeshStreamKey* MapSemantic(TA::EMeshStream_V1 Semantic)
 	{
-		for (const FRealtimeMeshElementType& Native : NativeTypes)
+		switch (Semantic)
 		{
-			if (UserType == Native)
-			{
-				return true;
-			}
+		case TA::EMeshStream_V1::Position:   return &FRealtimeMeshStreams::Position;
+		case TA::EMeshStream_V1::Tangents:   return &FRealtimeMeshStreams::Tangents;
+		case TA::EMeshStream_V1::TexCoords:  return &FRealtimeMeshStreams::TexCoords;
+		case TA::EMeshStream_V1::Color:      return &FRealtimeMeshStreams::Color;
+		case TA::EMeshStream_V1::Triangles:  return &FRealtimeMeshStreams::Triangles;
+		case TA::EMeshStream_V1::PolyGroups: return &FRealtimeMeshStreams::PolyGroups;
+		default:                             return nullptr;
 		}
-		return FRealtimeMeshTypeConversionUtilities::CanConvert(UserType, CanonicalType);
 	}
 
-	bool IsIndexDatum(ERealtimeMeshDatumType Datum)
-	{
-		return Datum == ERealtimeMeshDatumType::UInt16 || Datum == ERealtimeMeshDatumType::Int16
-			|| Datum == ERealtimeMeshDatumType::UInt32 || Datum == ERealtimeMeshDatumType::Int32;
-	}
-
-	// Reads index datum I of a tightly packed 16- or 32-bit index blob.
+	// Reads one datum of a tightly packed 16- or 32-bit index blob.
 	uint32 ReadIndexDatum(const void* Data, bool b16Bit, int32 DatumIndex)
 	{
 		return b16Bit
@@ -82,22 +73,17 @@ namespace RealtimeMesh::ContractsPrivate
 	{
 		TA::FMeshStreamDesc_V1 Desc;
 		const void* Data = nullptr;
+		// The caller's declared format, which the data blob is in.
 		FRealtimeMeshBufferLayout Layout = FRealtimeMeshBufferLayout::Invalid;
+		// The format the stream is stored in: the caller's format when it is native for
+		// the semantic, otherwise the semantic's canonical format.
+		FRealtimeMeshBufferLayout TargetLayout = FRealtimeMeshBufferLayout::Invalid;
 	};
 
-	// Builds the pass-through stream set: each stream keeps the CALLER's declared
-	// element format (validated native-or-convertible); RMC's data-type mapping
-	// and conversion machinery handle the rest downstream.
+	// Validity and storage follow FRealtimeMeshStreamSchema: native formats are copied
+	// as-is, convertible formats are converted to the stream's canonical GPU format.
 	bool BuildStreamSet(const TA::IMeshStreamSource_V1& Source, FRealtimeMeshStreamSet& OutStreamSet)
 	{
-		// Semantic -> (canonical, natives) acceptance sets.
-		const FRealtimeMeshElementType Float3 = GetRealtimeMeshDataElementType<FVector3f>();
-		const FRealtimeMeshElementType Float2 = GetRealtimeMeshDataElementType<FVector2f>();
-		const FRealtimeMeshElementType Half2 = GetRealtimeMeshDataElementType<FVector2DHalf>();
-		const FRealtimeMeshElementType ColorType = GetRealtimeMeshDataElementType<FColor>();
-		const FRealtimeMeshElementType PackedNormalType = GetRealtimeMeshDataElementType<FPackedNormal>();
-		const FRealtimeMeshElementType PackedRGBA16NType = GetRealtimeMeshDataElementType<FPackedRGBA16N>();
-
 		TMap<TA::EMeshStream_V1, FMappedStream> Streams;
 
 		const int32 NumStreams = Source.GetNumStreams();
@@ -125,47 +111,32 @@ namespace RealtimeMesh::ContractsPrivate
 				return false;
 			}
 
-			// Per-semantic format/shape acceptance.
-			bool bUsable = false;
-			switch (Desc.Semantic)
-			{
-			case TA::EMeshStream_V1::Position:
-				bUsable = Desc.NumElements == 1 && IsElementTypeUsable(ElementType, Float3, {Float3});
-				break;
-			case TA::EMeshStream_V1::Tangents:
-				bUsable = Desc.NumElements == 2
-					&& IsElementTypeUsable(ElementType, PackedNormalType, {PackedNormalType, PackedRGBA16NType});
-				break;
-			case TA::EMeshStream_V1::TexCoords:
-				bUsable = IsElementTypeUsable(ElementType, Float2, {Float2, Half2});
-				break;
-			case TA::EMeshStream_V1::Color:
-				bUsable = Desc.NumElements == 1 && IsElementTypeUsable(ElementType, ColorType, {ColorType});
-				break;
-			case TA::EMeshStream_V1::Triangles:
-				// 3 index datums per row, however the caller factors element/datum.
-				// Normalized to RMC's canonical factoring — scalar element x3 (the
-				// TIndex3 layout) — same bytes, but the shape the poly-group and
-				// render paths dispatch on.
-				bUsable = IsIndexDatum(ElementType.GetDatumType()) && Desc.NumDatums * Desc.NumElements == 3;
-				if (bUsable)
-				{
-					Mapped.Layout = FRealtimeMeshBufferLayout(FRealtimeMeshElementType(ElementType.GetDatumType(), 1), 3);
-				}
-				break;
-			case TA::EMeshStream_V1::PolyGroups:
-				bUsable = IsIndexDatum(ElementType.GetDatumType()) && Desc.NumDatums == 1 && Desc.NumElements == 1;
-				break;
-			default:
-				// Unknown semantic from a newer contract copy: reject rather than
-				// silently drop data the consumer expected to matter.
-				bUsable = false;
-				break;
-			}
-			if (!bUsable || Streams.Contains(Desc.Semantic))
+			// An unknown semantic from a newer contract copy is rejected rather than
+			// silently dropping data the consumer expected to matter.
+			const FRealtimeMeshStreamKey* StreamKey = MapSemantic(Desc.Semantic);
+			if (!StreamKey || Streams.Contains(Desc.Semantic))
 			{
 				return false;
 			}
+			const FRealtimeMeshStreamSchema& Schema = FRealtimeMeshStreamSchema::FindChecked(*StreamKey);
+
+			if (Schema.Domain == ERealtimeMeshStreamRowDomain::TriangleIndices)
+			{
+				// v1 defines a Triangles row as one triangle: three index datums however the
+				// caller factors them. Stored as scalar x3 (TIndex3), the shape the poly-group
+				// and render paths dispatch on.
+				if (Desc.NumDatums * Desc.NumElements != 3)
+				{
+					return false;
+				}
+				Mapped.Layout = FRealtimeMeshBufferLayout(FRealtimeMeshElementType(ElementType.GetDatumType(), 1), 3);
+			}
+
+			if (!Schema.AcceptsLayout(Mapped.Layout))
+			{
+				return false;
+			}
+			Mapped.TargetLayout = Schema.GetStorageLayout(Mapped.Layout);
 			Streams.Add(Desc.Semantic, Mapped);
 		}
 
@@ -182,7 +153,7 @@ namespace RealtimeMesh::ContractsPrivate
 		// streams match Triangles.
 		for (const TPair<TA::EMeshStream_V1, FMappedStream>& Pair : Streams)
 		{
-			const bool bPerTriangle = Pair.Key == TA::EMeshStream_V1::Triangles || Pair.Key == TA::EMeshStream_V1::PolyGroups;
+			const bool bPerTriangle = FRealtimeMeshStreamSchema::FindChecked(*MapSemantic(Pair.Key)).Domain != ERealtimeMeshStreamRowDomain::Vertex;
 			if (Pair.Value.Desc.NumRows != (bPerTriangle ? NumTriangles : NumVertices))
 			{
 				return false;
@@ -202,52 +173,62 @@ namespace RealtimeMesh::ContractsPrivate
 			}
 		}
 
-		// Copy each stream through in its declared layout. The consumer's rows are
-		// tightly packed; require RMC's computed stride to agree so the memcpy
-		// cannot reinterpret padding differently than the caller laid it out.
+		// RMC streams are tightly packed like the consumer's rows, so each copies with one memcpy.
 		for (const TPair<TA::EMeshStream_V1, FMappedStream>& Pair : Streams)
 		{
 			const FMappedStream& Mapped = Pair.Value;
 
-			FRealtimeMeshStreamKey StreamKey;
-			switch (Pair.Key)
-			{
-			case TA::EMeshStream_V1::Position:   StreamKey = FRealtimeMeshStreams::Position; break;
-			case TA::EMeshStream_V1::Tangents:   StreamKey = FRealtimeMeshStreams::Tangents; break;
-			case TA::EMeshStream_V1::TexCoords:  StreamKey = FRealtimeMeshStreams::TexCoords; break;
-			case TA::EMeshStream_V1::Color:      StreamKey = FRealtimeMeshStreams::Color; break;
-			case TA::EMeshStream_V1::Triangles:  StreamKey = FRealtimeMeshStreams::Triangles; break;
-			case TA::EMeshStream_V1::PolyGroups: StreamKey = FRealtimeMeshStreams::PolyGroups; break;
-			default: return false;
-			}
-
-			FRealtimeMeshStream Stream(StreamKey, Mapped.Layout);
+			FRealtimeMeshStream Stream(*MapSemantic(Pair.Key), Mapped.Layout);
 			const int32 Stride = Stream.GetStride();
-			const int32 PackedRowSize = FRealtimeMeshBufferLayoutUtilities::GetElementStride(Mapped.Layout.GetElementType()) * Mapped.Layout.GetNumElements();
-			if (Stride != PackedRowSize)
+			Stream.SetNumUninitialized(Mapped.Desc.NumRows);
+			FMemory::Memcpy(Stream.GetData(), Mapped.Data, static_cast<SIZE_T>(Stride) * Mapped.Desc.NumRows);
+			if (!Stream.ConvertTo(Mapped.TargetLayout))
 			{
 				return false;
 			}
-			Stream.SetNumUninitialized(Mapped.Desc.NumRows);
-			FMemory::Memcpy(Stream.GetData(), Mapped.Data, static_cast<SIZE_T>(Stride) * Mapped.Desc.NumRows);
 			OutStreamSet.AddStream(MoveTemp(Stream));
 		}
 		return true;
 	}
 
-	// Silent existence probe: unlike GetSectionGroup()/task-based lookups, a miss
-	// here must NOT log an error — an unknown id is a normal contract outcome.
-	bool SectionGroupExists(URealtimeMeshSimple& Simple, const FRealtimeMeshBufferSetKey& Key)
+	TSet<FRealtimeMeshBufferSetKey> GetBufferSetKeys(URealtimeMeshSimple& Simple, const FRealtimeMeshLODKey& LODKey)
+	{
+		TSet<FRealtimeMeshBufferSetKey> Keys;
+		FRealtimeMeshAccessor Accessor;
+		Accessor.AddLODTask<FRealtimeMeshLOD>(LODKey,
+			[&Keys](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLOD& LOD)
+			{
+				Keys = LOD.GetBufferSetKeys(LockContext);
+			});
+		Accessor.Execute(Simple.GetMeshData());
+		return Keys;
+	}
+
+	// An unknown id is a normal outcome here, so a missing buffer set isn't logged (a missing LOD is).
+	bool BufferSetExists(URealtimeMeshSimple& Simple, const FRealtimeMeshBufferSetKey& Key)
 	{
 		bool bExists = false;
 		FRealtimeMeshAccessor Accessor;
 		Accessor.AddLODTask<FRealtimeMeshLOD>(Key.LOD(),
 			[&bExists, &Key](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLOD& LOD)
 			{
-				bExists = LOD.GetSectionGroupKeys(LockContext).Contains(Key);
+				bExists = LOD.GetBufferSet(LockContext, Key).IsValid();
 			});
 		Accessor.Execute(Simple.GetMeshData());
 		return bExists;
+	}
+
+	FRealtimeMeshBufferSetKey AllocateGroupKey(URealtimeMeshSimple& Simple, int32 GroupId)
+	{
+		const FRealtimeMeshLODKey LODKey(0);
+		const TSet<FRealtimeMeshBufferSetKey> Used = GetBufferSetKeys(Simple, LODKey);
+		const FName Name(*FString::Printf(TEXT("TriAxisSimpleContract_%d"), GroupId));
+		int32 Slot = FirstContractSlot + GroupId % (MAX_int32 - FirstContractSlot);
+		while (Used.Contains(FRealtimeMeshBufferSetKey::Create(LODKey, Slot)))
+		{
+			Slot = Slot == MAX_int32 ? FirstContractSlot : Slot + 1;
+		}
+		return FRealtimeMeshBufferSetKey::Create(LODKey, Slot, Name);
 	}
 
 	// Validates the borrowed component pointer and resolves the Simple mesh on it.
@@ -264,9 +245,6 @@ namespace RealtimeMesh::ContractsPrivate
 	class FRealtimeMeshSimpleContractProvider final : public TA::IRealtimeMeshSimple_V1
 	{
 	public:
-		// Inherited GetModularFeatureName() from IRealtimeMeshSimple_V1 is used
-		// by the registration helper below.
-
 		virtual int32 GetRevision() const override
 		{
 			return TA::SimpleContractRevision_V1;
@@ -318,11 +296,23 @@ namespace RealtimeMesh::ContractsPrivate
 				return -1;
 			}
 
-			const int32 GroupId = NextGroupId.Increment();
+			// Drop groups whose mesh is gone.
+			for (auto It = Groups.CreateIterator(); It; ++It)
+			{
+				if (!It->Value.Mesh.IsValid())
+				{
+					It.RemoveCurrent();
+				}
+			}
+
+			const int32 GroupId = ++NextGroupId;
+			const FRealtimeMeshBufferSetKey Key = AllocateGroupKey(*Simple, GroupId);
+			Groups.Add(GroupId, FGroup{ Simple, Key });
+
 			const ERealtimeMeshSectionDrawType DrawType = Config.DrawType == TA::EMeshDrawType_V1::Dynamic
 				? ERealtimeMeshSectionDrawType::Dynamic
 				: ERealtimeMeshSectionDrawType::Static;
-			Simple->CreateBufferSet(MakeGroupKey(GroupId), MoveTemp(StreamSet),
+			Simple->CreateBufferSet(Key, MoveTemp(StreamSet),
 				FRealtimeMeshBufferSetConfig(DrawType), Config.bAutoSectionsFromPolyGroups != 0);
 			return GroupId;
 		}
@@ -331,7 +321,8 @@ namespace RealtimeMesh::ContractsPrivate
 		{
 			check(IsInGameThread());
 			URealtimeMeshSimple* Simple = ResolveSimpleMesh(Mesh);
-			if (!Simple || GroupId <= 0 || !SectionGroupExists(*Simple, MakeGroupKey(GroupId)))
+			const FRealtimeMeshBufferSetKey* Key = Simple ? FindOwnGroup(*Simple, GroupId) : nullptr;
+			if (!Key)
 			{
 				return false;
 			}
@@ -341,7 +332,7 @@ namespace RealtimeMesh::ContractsPrivate
 			{
 				return false;
 			}
-			Simple->UpdateBufferSet(MakeGroupKey(GroupId), MoveTemp(StreamSet));
+			Simple->UpdateBufferSet(*Key, MoveTemp(StreamSet));
 			return true;
 		}
 
@@ -349,11 +340,13 @@ namespace RealtimeMesh::ContractsPrivate
 		{
 			check(IsInGameThread());
 			URealtimeMeshSimple* Simple = ResolveSimpleMesh(Mesh);
-			if (!Simple || GroupId <= 0 || !SectionGroupExists(*Simple, MakeGroupKey(GroupId)))
+			const FRealtimeMeshBufferSetKey* Key = Simple ? FindOwnGroup(*Simple, GroupId) : nullptr;
+			if (!Key)
 			{
 				return false;
 			}
-			Simple->RemoveBufferSet(MakeGroupKey(GroupId));
+			Simple->RemoveBufferSet(*Key);
+			Groups.Remove(GroupId);
 			return true;
 		}
 
@@ -374,7 +367,26 @@ namespace RealtimeMesh::ContractsPrivate
 		}
 
 	private:
-		FThreadSafeCounter NextGroupId;   // ids start at 1; 0/negatives never valid
+		// The key of a group this provider created on Simple and that still exists, or null.
+		const FRealtimeMeshBufferSetKey* FindOwnGroup(URealtimeMeshSimple& Simple, int32 GroupId)
+		{
+			const FGroup* Group = Groups.Find(GroupId);
+			if (!Group || Group->Mesh.Get() != &Simple || !BufferSetExists(Simple, Group->Key))
+			{
+				return nullptr;
+			}
+			return &Group->Key;
+		}
+
+		struct FGroup
+		{
+			TWeakObjectPtr<URealtimeMeshSimple> Mesh;
+			FRealtimeMeshBufferSetKey Key;
+		};
+
+		// Game thread only, like every contract call.
+		TMap<int32, FGroup> Groups;
+		int32 NextGroupId = 0;   // ids start at 1; 0/negatives never valid
 	};
 
 	// Registers at module load, unregisters at unload.

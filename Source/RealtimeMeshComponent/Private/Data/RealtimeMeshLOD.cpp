@@ -1,6 +1,7 @@
 ﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "Data/RealtimeMeshLOD.h"
+#include "RealtimeMeshLockChecks.h"
 #include "Data/RealtimeMeshShared.h"
 #include "Data/RealtimeMeshBufferSet.h"
 #include "Core/RealtimeMeshLODConfig.h"
@@ -17,27 +18,31 @@ namespace RealtimeMesh
 	{
 	}
 
-	bool FRealtimeMeshLOD::HasSectionGroups(const FRealtimeMeshLockContext& LockContext) const
+	bool FRealtimeMeshLOD::HasBufferSets(const FRealtimeMeshLockContext& LockContext) const
 	{
-		return SectionGroups.Num() > 0;
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		return BufferSets.Num() > 0;
 	}
 
-	FRealtimeMeshSectionGroupPtr FRealtimeMeshLOD::GetSectionGroup(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+	FRealtimeMeshBufferSetPtr FRealtimeMeshLOD::GetBufferSet(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& BufferSetKey) const
 	{
-		if (const FRealtimeMeshSectionGroupRef* Found = SectionGroups.Find(SectionGroupKey))
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		if (const FRealtimeMeshBufferSetRef* Found = BufferSets.Find(BufferSetKey))
 		{
 			return *Found;
 		}
-		return FRealtimeMeshSectionGroupPtr();
+		return FRealtimeMeshBufferSetPtr();
 	}
 
 	TOptional<FBoxSphereBounds3f> FRealtimeMeshLOD::GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Bounds.Get();
 	}
 
 	void FRealtimeMeshLOD::Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshLODConfig& InConfig)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Config = InConfig;
 		Bounds.Reset();
 
@@ -46,22 +51,22 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLOD::Reset(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		const auto SectionGroupsToRemove = GetSectionGroupKeys(UpdateContext);
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		const auto BufferSetsToRemove = GetBufferSetKeys(UpdateContext);
 
 		Config = FRealtimeMeshLODConfig();
-		SectionGroups.Empty();
+		BufferSets.Empty();
 		Bounds.Reset();
 
-		// Queue removal of the now-orphaned section groups from the render proxy,
-		// otherwise the proxy keeps their stale buffer sets until an unrelated recreate.
+		// Otherwise the proxy keeps the stale buffer sets until an unrelated recreate.
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			for (const FRealtimeMeshBufferSetKey& SectionGroupKey : SectionGroupsToRemove)
+			for (const FRealtimeMeshBufferSetKey& BufferSetKey : BufferSetsToRemove)
 			{
-				ProxyBuilder->AddLODTask(Key, [SectionGroupKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key, [BufferSetKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 				{
-					Proxy.RemoveSectionGroup(SectionGroupKey);
-				}, true);
+					Proxy.RemoveBufferSet(BufferSetKey);
+				});
 			}
 		}
 
@@ -69,10 +74,12 @@ namespace RealtimeMesh
 
 		UpdateContext.GetState().ConfigDirtyTree.Flag(Key);
 		UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
+		UpdateContext.GetState().bNeedsCollisionUpdate = true;
 	}
 
 	void FRealtimeMeshLOD::UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshLODConfig& InConfig)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Config = InConfig;
 
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
@@ -80,109 +87,108 @@ namespace RealtimeMesh
 			ProxyBuilder->AddLODTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 			{
 				Proxy.UpdateConfig(Config);
-			}, true);
+			});
 		}
 
 		UpdateContext.GetState().ConfigDirtyTree.Flag(Key);
 	}
 	
-	void FRealtimeMeshLOD::CreateOrUpdateSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshBufferSetConfig& InConfig)
+	void FRealtimeMeshLOD::CreateOrUpdateBufferSet(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& InConfig)
 	{
-		if (!SectionGroups.Contains(SectionGroupKey))
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		if (!BufferSets.Contains(BufferSetKey))
 		{
-			SectionGroups.Add(Context->CreateSectionGroup(SectionGroupKey));
+			BufferSets.Add(Context->CreateBufferSet(BufferSetKey));
 
 			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 			{
-				ProxyBuilder->AddLODTask(Key, [SectionGroupKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key, [BufferSetKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 				{
-					Proxy.CreateSectionGroupIfNotExists(SectionGroupKey);
+					Proxy.CreateBufferSetIfNotExists(BufferSetKey);
 				});
 			}
 		}
 
-		const auto& SectionGroup = *SectionGroups.Find(SectionGroupKey);
-		SectionGroup->Initialize(UpdateContext, InConfig);
+		const auto& BufferSet = *BufferSets.Find(BufferSetKey);
+		BufferSet->Initialize(UpdateContext, InConfig);
 	}
 
-	void FRealtimeMeshLOD::RemoveSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey)
+	void FRealtimeMeshLOD::RemoveBufferSet(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& BufferSetKey)
 	{
-		if (SectionGroups.Remove(SectionGroupKey))
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		if (BufferSets.Remove(BufferSetKey))
 		{
 			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 			{
-				ProxyBuilder->AddLODTask(Key, [SectionGroupKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key, [BufferSetKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 				{
-					Proxy.RemoveSectionGroup(SectionGroupKey);
-				}, true);
+					Proxy.RemoveBufferSet(BufferSetKey);
+				});
 			}
+			MarkBoundsDirtyIfNotOverridden(UpdateContext);
+			// The buffer set's collision, if it had any, goes too.
+			UpdateContext.GetState().bNeedsCollisionUpdate = true;
 		}
 	}
 
 
 	bool FRealtimeMeshLOD::Serialize(FArchive& Ar)
 	{
-		int32 NumSectionGroups = SectionGroups.Num();
-		Ar << NumSectionGroups;
+		int32 NumBufferSets = BufferSets.Num();
+		Ar << NumBufferSets;
 
 		if (Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) < FRealtimeMeshVersion::DataRestructure)
 		{
-			SectionGroups.Empty();
-			for (int32 Index = 0; Index < NumSectionGroups; Index++)
+			BufferSets.Empty();
+			for (int32 Index = 0; Index < NumBufferSets; Index++)
 			{
-				int32 SectionGroupIndex;
-				Ar << SectionGroupIndex;
+				int32 BufferSetIndex;
+				Ar << BufferSetIndex;
 
-				FRealtimeMeshBufferSetKey SectionGroupKey = FRealtimeMeshBufferSetKey::Create(Key, SectionGroupIndex);
-				auto SectionGroup = Context->CreateSectionGroup(SectionGroupKey);
-				SectionGroup->Serialize(Ar);
-				SectionGroups.Add(SectionGroup);
+				FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::Create(Key, BufferSetIndex);
+				auto BufferSet = Context->CreateBufferSet(BufferSetKey);
+				BufferSet->Serialize(Ar);
+				BufferSets.Add(BufferSet);
 			}
 		}
 		else if (Ar.IsLoading())
 		{
-			// Group-key identity is (LODIndex, SlotIndex); the friendly Name is metadata.
-			// Pre-SerializeSectionGroupKeySlotIndex assets stored only the Name, and the
-			// SlotIndex was re-derived from FCrc::StrCrc32(Name) via the FName Create factory.
-			// That silently collapsed distinct groups that shared a name (e.g. every procedural
-			// group is named "PMC") down to one identical key, so the TSet kept only the last.
-			// From v16 on we also read the SlotIndex directly so distinct groups keep distinct
-			// keys and survive the round trip.
+			// Key identity is (LODIndex, SlotIndex); Name is metadata. Assets older than
+			// SerializeSectionGroupKeySlotIndex stored only the Name and derive the slot from its
+			// CRC, which collapses same-named groups (e.g. every "PMC" group) into one key.
 			const bool bHasDirectSlotIndex =
 				Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= FRealtimeMeshVersion::SerializeSectionGroupKeySlotIndex;
 
-			SectionGroups.Empty();
-			for (int32 Index = 0; Index < NumSectionGroups; Index++)
+			BufferSets.Empty();
+			for (int32 Index = 0; Index < NumBufferSets; Index++)
 			{
-				FName SectionGroupName;
-				Ar << SectionGroupName;
+				FName BufferSetName;
+				Ar << BufferSetName;
 
-				FRealtimeMeshBufferSetKey SectionGroupKey = FRealtimeMeshBufferSetKey::Create(Key, SectionGroupName);
+				FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::Create(Key, BufferSetName);
 				if (bHasDirectSlotIndex)
 				{
-					int32 SectionGroupSlotIndex;
-					Ar << SectionGroupSlotIndex;
-					SectionGroupKey = FRealtimeMeshBufferSetKey::Create(Key, SectionGroupSlotIndex, SectionGroupName);
+					int32 BufferSetSlotIndex;
+					Ar << BufferSetSlotIndex;
+					BufferSetKey = FRealtimeMeshBufferSetKey::Create(Key, BufferSetSlotIndex, BufferSetName);
 				}
 
-				auto SectionGroup = Context->CreateSectionGroup(SectionGroupKey);
-				SectionGroup->Serialize(Ar);
-				SectionGroups.Add(SectionGroup);
+				auto BufferSet = Context->CreateBufferSet(BufferSetKey);
+				BufferSet->Serialize(Ar);
+				BufferSets.Add(BufferSet);
 			}
 		}
 		else
 		{
-			// Always write the SlotIndex directly (this save path is only reached at the
-			// current version, which is >= SerializeSectionGroupKeySlotIndex). See the load
-			// branch for why name-only would collapse same-named groups.
-			for (const auto& SectionGroup : SectionGroups)
+			// Always write the SlotIndex; name-only would collapse same-named groups (see load branch).
+			for (const auto& BufferSet : BufferSets)
 			{
-				const FRealtimeMeshBufferSetKey SectionGroupKey = SectionGroup->GetKey_AssumesLocked();
-				FName SectionGroupName = SectionGroupKey.Name();
-				Ar << SectionGroupName;
-				int32 SectionGroupSlotIndex = SectionGroupKey.Index();
-				Ar << SectionGroupSlotIndex;
-				SectionGroup->Serialize(Ar);
+				const FRealtimeMeshBufferSetKey BufferSetKey = BufferSet->GetKey_AssumesLocked();
+				FName BufferSetName = BufferSetKey.Name();
+				Ar << BufferSetName;
+				int32 BufferSetSlotIndex = BufferSetKey.Index();
+				Ar << BufferSetSlotIndex;
+				BufferSet->Serialize(Ar);
 			}
 		}
 
@@ -193,56 +199,84 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLOD::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddLODTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 			{
 				Proxy.UpdateConfig(Config);
-			}, true);
+			});
 		
-			for (const auto& SectionGroup : SectionGroups)
+			for (const auto& BufferSet : BufferSets)
 			{
-				ProxyBuilder->AddLODTask(Key, [SectionGroupKey = SectionGroup->GetKey(UpdateContext)](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key, [BufferSetKey = BufferSet->GetKey(UpdateContext)](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& Proxy)
 				{
-					Proxy.CreateSectionGroupIfNotExists(SectionGroupKey);
-				}, true);
+					Proxy.CreateBufferSetIfNotExists(BufferSetKey);
+				});
 
-				SectionGroup->InitializeProxy(UpdateContext);
+				BufferSet->InitializeProxy(UpdateContext);
 			}
 		}
 	}
 
 
-	TSet<FRealtimeMeshBufferSetKey> FRealtimeMeshLOD::GetSectionGroupKeys(const FRealtimeMeshLockContext& LockContext) const
+	TSet<FRealtimeMeshBufferSetKey> FRealtimeMeshLOD::GetBufferSetKeys(const FRealtimeMeshLockContext& LockContext) const
 	{
-		TSet<FRealtimeMeshBufferSetKey> SectionGroupKeys;
-		for (const auto& SectionGroup : SectionGroups)
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		TSet<FRealtimeMeshBufferSetKey> BufferSetKeys;
+		for (const auto& BufferSet : BufferSets)
 		{
-			SectionGroupKeys.Add(SectionGroup->GetKey(LockContext));
+			BufferSetKeys.Add(BufferSet->GetKey(LockContext));
 		}
-		return SectionGroupKeys;
+		return BufferSetKeys;
 	}
 
 	void FRealtimeMeshLOD::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		// Only descend into section groups the update touched (see FRealtimeMesh::FinalizeUpdate).
-		// A group with only stream edits doesn't flag the bounds tree, so consult both.
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Only descend into groups the update touched, found from the dirty trees (which hold only what this update
+		// flagged) so the cost follows the edit, not the number of groups. Stream-only edits don't flag the bounds
+		// tree, so the stream trees count too. A group's FinalizeUpdate only flags itself and this LOD.
 		FRealtimeMeshUpdateState& State = UpdateContext.GetState();
-		for (const auto& SectionGroup : SectionGroups)
+		TBitArray<TInlineAllocator<16>> Touched(false, BufferSets.GetMaxIndex());
+		auto MarkTouched = [&](const FRealtimeMeshBufferSetKey& BufferSetKey)
 		{
-			const FRealtimeMeshBufferSetKey SectionGroupKey = SectionGroup->GetKey(UpdateContext);
-			if (State.BoundsDirtyTree.IsDirty(SectionGroupKey) || State.StreamRangeDirtyTree.IsDirty(SectionGroupKey) || State.StreamDirtyTree.HasDirtyStreams(SectionGroupKey))
+			const FSetElementId Id = BufferSets.FindId(BufferSetKey);
+			if (Id.IsValidId())
 			{
-				SectionGroup->FinalizeUpdate(UpdateContext);
+				Touched[Id.AsInteger()] = true;
 			}
+		};
+		State.BoundsDirtyTree.ForEachDirtyEntry([&](int32 LODIndex, int32 BufferSetSlot)
+		{
+			if (LODIndex == Key.Index() && BufferSetSlot != INDEX_NONE)
+			{
+				MarkTouched(FRealtimeMeshBufferSetKey::Create(Key, BufferSetSlot));
+			}
+		});
+		State.StreamRangeDirtyTree.ForEach([&](const FRealtimeMeshSectionKey& SectionKey)
+		{
+			if (SectionKey.LOD() == Key)
+			{
+				MarkTouched(SectionKey.BufferSet());
+			}
+		});
+		State.StreamDirtyTree.ForEachDirtyGroup([&](const FRealtimeMeshBufferSetKey& BufferSetKey)
+		{
+			if (BufferSetKey.LOD() == Key)
+			{
+				MarkTouched(BufferSetKey);
+			}
+		});
+		for (TConstSetBitIterator<TInlineAllocator<16>> It(Touched); It; ++It)
+		{
+			BufferSets[FSetElementId::FromInteger(It.GetIndex())]->FinalizeUpdate(UpdateContext);
 		}
 
-		// Update bounds
 		if (UpdateContext.GetState().BoundsDirtyTree.IsDirty(Key) && !Bounds.HasUserSetBounds())
 		{
-			// DUP-008: shared accumulate-hull helper (RealtimeMeshShared.h).
-			const TOptional<FBoxSphereBounds3f> NewBounds = AccumulateBounds(SectionGroups,
-				[&UpdateContext](const FRealtimeMeshSectionGroupRef& SectionGroup) { return SectionGroup->GetLocalBounds(UpdateContext); });
+			const TOptional<FBoxSphereBounds3f> NewBounds = AccumulateBounds(BufferSets,
+				[&UpdateContext](const FRealtimeMeshBufferSetRef& BufferSet) { return BufferSet->GetLocalBounds(UpdateContext); });
 
 			if (NewBounds)
 			{
@@ -259,6 +293,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLOD::MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearCachedValue();
 		if (!Bounds.HasUserSetBounds())
 		{

@@ -1,24 +1,24 @@
 ﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "Data/RealtimeMeshBufferSet.h"
+#include "RealtimeMeshLockChecks.h"
 #include "Data/RealtimeMeshShared.h"
 #include "Data/RealtimeMeshSection.h"
 #include "Data/RealtimeMeshUpdateBuilder.h"
 #include "RenderProxy/RealtimeMeshGPUBuffer.h"
 #include "RenderProxy/RealtimeMeshProxyCommandBatch.h"
 #include "RenderProxy/RealtimeMeshBufferSetProxy.h"
+#include "RenderProxy/RealtimeMeshLODProxy.h"
 #include "Logging/MessageLog.h"
 
 namespace RealtimeMesh
 {
-	// Kill switch for the in-place GPU fast-update path. When 0, EditMeshInPlace[Ranged]
-	// on Dynamic section groups routes through the normal reallocating update instead of
-	// the staging-copy in-place path. Defaults on; flip off to isolate rendering issues.
+	// Kill switch for the in-place GPU fast-update path; turn off to isolate rendering issues.
 	static int32 GRealtimeMeshEnableInPlaceUpdate = 1;
 	static FAutoConsoleVariableRef CVarRealtimeMeshEnableInPlaceUpdate(
 		TEXT("RealtimeMesh.InPlaceUpdate.Enabled"),
 		GRealtimeMeshEnableInPlaceUpdate,
-		TEXT("Enable the in-place GPU stream fast-update path for Dynamic section groups (1, default) or force the full reallocating update (0)."),
+		TEXT("Enable the in-place GPU stream fast-update path for CPU-writable buffer sets (1, default) or force the full reallocating update (0)."),
 		ECVF_Default);
 
 	FRealtimeMeshBufferSet::FRealtimeMeshBufferSet(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshBufferSetKey& InKey)
@@ -29,7 +29,7 @@ namespace RealtimeMesh
 
 	FRealtimeMeshStreamRange FRealtimeMeshBufferSet::GetInUseRange(const FRealtimeMeshLockContext& LockContext) const
 	{
-		// DUP-008: shared hull-accumulate overload (RealtimeMeshShared.h).
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		const TOptional<FRealtimeMeshStreamRange> NewRange = AccumulateStreamRangeHull(Sections,
 			[&LockContext](const FRealtimeMeshSectionRef& Section) { return Section->GetStreamRange(LockContext); });
 
@@ -38,31 +38,37 @@ namespace RealtimeMesh
 
 	TOptional<FBoxSphereBounds3f> FRealtimeMeshBufferSet::GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Bounds.Get();
 	}
 
 	bool FRealtimeMeshBufferSet::HasSections(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Sections.Num() > 0;
 	}
 
 	int32 FRealtimeMeshBufferSet::NumSections(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Sections.Num();
 	}
 
 	bool FRealtimeMeshBufferSet::HasStreams(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Streams.Num() > 0;
 	}
 
 	TSet<FRealtimeMeshStreamKey> FRealtimeMeshBufferSet::GetStreamKeys(const FRealtimeMeshLockContext& LockContext) const
 	{
-		return Streams;
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		return Streams.GetStreamKeys();
 	}
 
 	TSet<FRealtimeMeshSectionKey> FRealtimeMeshBufferSet::GetSectionKeys(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		TSet<FRealtimeMeshSectionKey> SectionKeys;
 		for (const auto& Section : Sections)
 		{
@@ -73,6 +79,7 @@ namespace RealtimeMesh
 
 	FRealtimeMeshSectionPtr FRealtimeMeshBufferSet::GetSection(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshSectionKey& SectionKey) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		if (SectionKey.IsPartOf(Key))
 		{
 			if (const FRealtimeMeshSectionRef* Found = Sections.Find(SectionKey))
@@ -85,9 +92,14 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetConfig& InConfig)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Streams stay: a managed buffer set keeps its CPU copy across a re-initialization, and InitializeProxy sends it again.
 		Config = InConfig;
-		Streams.Empty();
-		Sections.Empty();
+		// One by one, so the render proxy drops them too and their collision goes.
+		for (const FRealtimeMeshSectionKey& SectionKey : GetSectionKeys(UpdateContext))
+		{
+			RemoveSection(UpdateContext, SectionKey);
+		}
 		Bounds.Reset();
 
 		InitializeProxy(UpdateContext);
@@ -98,38 +110,42 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::Reset(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		Streams.Empty();
 		Initialize(UpdateContext, FRealtimeMeshBufferSetConfig());
 	}
 
 	void FRealtimeMeshBufferSet::SetOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext, const FBoxSphereBounds3f& InBounds)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.SetUserSetBounds(InBounds);
 		UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
 	}
 
 	void FRealtimeMeshBufferSet::ClearOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearUserSetBounds();
 		UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
 	}
 
 	void FRealtimeMeshBufferSet::UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetConfig& InConfig)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateConfig(UpdateContext, [InConfig](FRealtimeMeshBufferSetConfig& ExistingConfig) { ExistingConfig = InConfig; });
 	}
 
 	void FRealtimeMeshBufferSet::UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, TFunction<void(FRealtimeMeshBufferSetConfig&)> EditFunc)
 	{
-		bool bShouldRecreateProxy = ShouldRecreateProxyOnChange(UpdateContext);
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		EditFunc(Config);
-		bShouldRecreateProxy |= ShouldRecreateProxyOnChange(UpdateContext);
 
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			ProxyBuilder->AddSectionGroupTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+			ProxyBuilder->AddBufferSetTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
 			{
 				Proxy.UpdateConfig(Config);
-			}, bShouldRecreateProxy);
+			});
 		}
 
 		UpdateContext.GetState().ConfigDirtyTree.Flag(Key);
@@ -137,75 +153,80 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::CreateOrUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream)
 	{
-		const auto StreamKey = Stream.GetStreamKey();
-		bool bAlreadyExisted = false;
-
-		// Make sure we have the stream registered
-		Streams.FindOrAdd(StreamKey, &bAlreadyExisted);
-
-		// Create the update data for the GPU
-		if (Context->WantsStreamOnGPU(StreamKey))
-		{
-			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
-			{
-				if (Stream.Num() > 0)
-				{
-					// Stream is an rvalue owned exclusively by us here; move its payload into the
-					// GPU update data instead of deep-copying (managed path already copied once).
-					const auto UpdateData = MakeShared<FRealtimeMeshSectionGroupStreamUpdateData>(MoveTemp(Stream), GetGPUBufferUsageFlags());
-					UpdateData->CreateBufferAsyncIfPossible(UpdateContext);
-
-					ProxyBuilder->AddSectionGroupTask(Key, [UpdateData = UpdateData](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
-					{
-						Proxy.CreateOrUpdateStream(RHICmdList, UpdateData);
-					}, ShouldRecreateProxyOnChange(UpdateContext));
-				}
-				else
-				{
-					ProxyBuilder->AddSectionGroupTask(Key, [StreamKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
-					{
-						Proxy.RemoveStream(StreamKey);
-					}, ShouldRecreateProxyOnChange(UpdateContext));
-				}
-			}
-		}
-
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+		// The upload takes the rows: this function doesn't keep a CPU copy (a subclass may, in Streams).
+		RecordStream(StreamKey, Stream.GetLayout());
+		UploadStream(UpdateContext, StreamKey, MakeShared<const FRealtimeMeshStream>(MoveTemp(Stream)));
 		UpdateContext.GetState().StreamDirtyTree.Flag(Key, StreamKey);
 	}
 
-	void FRealtimeMeshBufferSet::FastUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream, const FInt32Range& ElementRange)
+	void FRealtimeMeshBufferSet::RecordStream(const FRealtimeMeshStreamKey& StreamKey, const FRealtimeMeshBufferLayout& Layout)
 	{
-		const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+		// Rows a subclass keeps in Streams stay; an entry without rows takes the uploaded stream's layout.
+		const FRealtimeMeshStream* Existing = AsConst(Streams).Find(StreamKey);
+		if (!Existing || (Existing->Num() == 0 && Existing->GetLayout() != Layout))
+		{
+			Streams.AddStream(StreamKey, Layout);
+		}
+	}
 
-		// In-place is only viable for an existing vertex stream on a Dynamic buffer set with
-		// data to upload. New streams, index/topology streams, and Static (non-lockable)
-		// buffer sets use the normal reallocating path.
+	void FRealtimeMeshBufferSet::UploadStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey, const TSharedRef<const FRealtimeMeshStream>& Payload)
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		if (!Context->WantsStreamOnGPU(StreamKey))
+		{
+			return;
+		}
+		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
+		{
+			if (Payload->Num() > 0)
+			{
+				const auto UpdateData = MakeShared<FRealtimeMeshBufferSetStreamUpdateData>(StreamKey, Payload, GetGPUBufferUsageFlags());
+				UpdateData->CreateBufferAsyncIfPossible(UpdateContext);
+
+				ProxyBuilder->AddBufferSetTask(Key, [UpdateData = UpdateData](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+				{
+					Proxy.CreateOrUpdateStream(RHICmdList, UpdateData);
+				});
+			}
+			else
+			{
+				ProxyBuilder->AddBufferSetTask(Key, [StreamKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+				{
+					Proxy.RemoveStream(StreamKey);
+				});
+			}
+		}
+	}
+
+	void FRealtimeMeshBufferSet::UploadStreamInPlace(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey,
+		const TSharedRef<const FRealtimeMeshStream>& Payload, const FInt32Range& ElementRange)
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// A stream the GPU doesn't have yet passes too: the render thread then publishes instead.
 		const bool bEligible =
 			GRealtimeMeshEnableInPlaceUpdate != 0 &&
-			Config.DrawType == ERealtimeMeshSectionDrawType::Dynamic &&
+			Config.IsCPUWritable() &&
 			StreamKey.IsVertexStream() &&
-			Streams.Contains(StreamKey) &&
-			Stream.Num() > 0 &&
+			Payload->Num() > 0 &&
 			Context->WantsStreamOnGPU(StreamKey);
 
 		if (!bEligible)
 		{
-			// Note: explicit base call (the CPU stream storage is already updated by the
-			// caller, mirroring EditMeshData), avoiding a managed re-add / poly-group pass.
-			FRealtimeMeshBufferSet::CreateOrUpdateStream(UpdateContext, MoveTemp(Stream));
+			UploadStream(UpdateContext, StreamKey, Payload);
 			return;
 		}
 
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			// Resolve the element range (empty = whole stream), clamped to the stream.
-			const int32 Num = Stream.Num();
+			// Empty range = whole stream.
+			const int32 Num = Payload->Num();
 			int32 Offset = 0;
 			int32 Count = Num;
 			if (!ElementRange.IsEmpty())
 			{
-				// FInt32Range is treated as a half-open [lower, upper) element span, matching
-				// FRealtimeMeshStreamRange usage elsewhere.
+				// Half-open [lower, upper), matching FRealtimeMeshStreamRange.
 				Offset = FMath::Clamp(ElementRange.GetLowerBoundValue(), 0, Num);
 				const int32 Span = ElementRange.GetUpperBoundValue() - ElementRange.GetLowerBoundValue();
 				Count = FMath::Clamp(Span, 0, Num - Offset);
@@ -216,15 +237,33 @@ namespace RealtimeMesh
 				Count = Num;
 			}
 
-			// Stream is an rvalue owned exclusively by us here; move its payload into the
-			// GPU update data instead of deep-copying. Num/Offset/Count already captured above.
-			const auto UpdateData = MakeShared<FRealtimeMeshSectionGroupStreamUpdateData>(MoveTemp(Stream), GetGPUBufferUsageFlags());
-			ProxyBuilder->AddInPlaceStreamUpdate(Key, UpdateData, Offset, Count);
+			ProxyBuilder->AddInPlaceStreamUpdate(Key, MakeShared<FRealtimeMeshBufferSetStreamUpdateData>(StreamKey, Payload, GetGPUBufferUsageFlags()), Offset, Count);
+		}
+	}
+
+	void FRealtimeMeshBufferSet::CommitStreamEdit(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey, const FInt32Range& ElementRange)
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		if (const TSharedPtr<const FRealtimeMeshStream> Payload = Streams.Share(StreamKey))
+		{
+			UploadStreamInPlace(UpdateContext, StreamKey, Payload.ToSharedRef(), ElementRange);
 		}
 
 		UpdateContext.GetState().StreamDirtyTree.Flag(Key, StreamKey);
+		if (StreamKey == FRealtimeMeshStreams::Position)
+		{
+			UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
+		}
+	}
 
-		// Position changes move the mesh's bounds; flag so the bounds pass refreshes them.
+	void FRealtimeMeshBufferSet::FastUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream, const FInt32Range& ElementRange)
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+		RecordStream(StreamKey, Stream.GetLayout());
+		UploadStreamInPlace(UpdateContext, StreamKey, MakeShared<const FRealtimeMeshStream>(MoveTemp(Stream)), ElementRange);
+
+		UpdateContext.GetState().StreamDirtyTree.Flag(Key, StreamKey);
 		if (StreamKey == FRealtimeMeshStreams::Position)
 		{
 			UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
@@ -233,16 +272,17 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::RemoveStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (Streams.Remove(StreamKey))
 		{
 			if (Context->WantsStreamOnGPU(StreamKey))
 			{
 				if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 				{
-					ProxyBuilder->AddSectionGroupTask(Key, [StreamKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+					ProxyBuilder->AddBufferSetTask(Key, [StreamKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
 					{
 						Proxy.RemoveStream(StreamKey);
-					}, ShouldRecreateProxyOnChange(UpdateContext));
+					});
 				}
 			}
 		}
@@ -252,10 +292,8 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::SetAllStreams(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStreamSet&& InStreams)
 	{
-		TSet<FRealtimeMeshStreamKey> ExistingStreamKeys = Streams;
-
-		// Remove all old streams
-		for (const FRealtimeMeshStreamKey& StreamKey : ExistingStreamKeys)
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		for (const FRealtimeMeshStreamKey& StreamKey : Streams.GetStreamKeys())
 		{
 			if (!InStreams.Contains(StreamKey))
 			{
@@ -263,7 +301,7 @@ namespace RealtimeMesh
 			}
 		}
 
-		// Create/Update streams
+		// InStreams is the caller's and nothing shares it, so ForEach copies nothing; each stream is moved on.
 		InStreams.ForEach([&](FRealtimeMeshStream& Stream)
 		{
 			CreateOrUpdateStream(UpdateContext, MoveTemp(Stream));			
@@ -273,6 +311,7 @@ namespace RealtimeMesh
 	void FRealtimeMeshBufferSet::CreateOrUpdateSection(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionKey& SectionKey,
 		const FRealtimeMeshSectionConfig& InConfig, const FRealtimeMeshStreamRange& InStreamRange)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		check(SectionKey.IsPartOf(Key));
 
 		const bool bExisted = Sections.Contains(SectionKey);
@@ -284,9 +323,9 @@ namespace RealtimeMesh
 
 			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 			{
-				ProxyBuilder->AddSectionGroupTask(Key, [SectionKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key.LOD(), [SectionKey, BufferSetIndex = Key.Index()](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& LOD)
 				{
-					Proxy.CreateSectionIfNotExists(SectionKey);
+					LOD.CreateSectionIfNotExists(SectionKey, BufferSetIndex);
 				});
 			}
 		}
@@ -297,15 +336,19 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::RemoveSection(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionKey& SectionKey)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (Sections.Remove(SectionKey))
 		{
 			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 			{
-				ProxyBuilder->AddSectionGroupTask(Key, [SectionKey](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key.LOD(), [SectionKey](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& LOD)
 				{
-					Proxy.RemoveSection(SectionKey);
-				}, ShouldRecreateProxyOnChange(UpdateContext));
+					LOD.RemoveSection(SectionKey);
+				});
 			}
+			MarkBoundsDirtyIfNotOverridden(UpdateContext);
+			// The section's collision, if it had any, goes too.
+			UpdateContext.GetState().bNeedsCollisionUpdate = true;
 		}
 	}
 
@@ -360,16 +403,22 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			// We only send sections here, we rely on the derived to setup the streams
+			// Sent even with no sections: Initialize empties them first, and sections created later don't carry the config.
+			ProxyBuilder->AddBufferSetTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+			{
+				Proxy.UpdateConfig(Config);
+			});
+
+			// Only sections; derived classes set up the streams.
 			for (const auto& Section : Sections)
 			{
-				ProxyBuilder->AddSectionGroupTask(Key, [SectionKey = Section->GetKey(UpdateContext), Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
+				ProxyBuilder->AddLODTask(Key.LOD(), [SectionKey = Section->GetKey(UpdateContext), BufferSetIndex = Key.Index()](FRHICommandListBase& RHICmdList, FRealtimeMeshLODProxy& LOD)
 				{
-					Proxy.CreateSectionIfNotExists(SectionKey);
-					Proxy.UpdateConfig(Config);
-				}, ShouldRecreateProxyOnChange(UpdateContext));
+					LOD.CreateSectionIfNotExists(SectionKey, BufferSetIndex);
+				});
 
 				Section->InitializeProxy(UpdateContext);
 			}
@@ -378,11 +427,9 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSet::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		// Only descend into sections that could do finalize work. A section's bounds recompute
-		// is driven by its own bounds/stream-range dirtiness, or by any of the group's streams
-		// changing (which affects every section in the group). Streams are tracked per group,
-		// so a group-wide stream edit forces the whole loop; otherwise only individually dirty
-		// sections are visited.
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Streams are tracked per buffer set, so any stream edit dirties every section; otherwise
+		// only visit sections whose own bounds or stream range are dirty.
 		FRealtimeMeshUpdateState& State = UpdateContext.GetState();
 		const bool bGroupStreamsDirty = State.StreamDirtyTree.HasDirtyStreams(Key);
 		for (const auto& Section : Sections)
@@ -394,10 +441,8 @@ namespace RealtimeMesh
 			}
 		}
 
-		// Update bounds
 		if (UpdateContext.GetState().BoundsDirtyTree.IsDirty(Key) && !Bounds.HasUserSetBounds())
 		{
-			// DUP-008: shared accumulate-hull helper (RealtimeMeshShared.h).
 			const TOptional<FBoxSphereBounds3f> NewBounds = AccumulateBounds(Sections,
 				[&UpdateContext](const FRealtimeMeshSectionRef& Section) { return Section->GetLocalBounds(UpdateContext); });
 			if (NewBounds.IsSet())
@@ -414,7 +459,8 @@ namespace RealtimeMesh
 	}
 
 	void FRealtimeMeshBufferSet::MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext)
-	{	
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearCachedValue();
 		if (!Bounds.HasUserSetBounds())
 		{

@@ -3,6 +3,7 @@
 
 #include "Mesh/RealtimeMeshCardRepresentation.h"
 #include "MeshCardBuild.h"
+#include "RealtimeMeshSerializationGuards.h"
 
 
 FRealtimeMeshCardRepresentation::FRealtimeMeshCardRepresentation()
@@ -45,7 +46,8 @@ void FRealtimeMeshCardRepresentation::Serialize(FArchive& Ar, UObject* Owner)
 {
 	Ar << Bounds;
 	Ar << bMostlyTwoSided;
-	Ar << CardBuildData;
+	// A card is at least its oriented box (five float vectors) and a one byte direction index.
+	RealtimeMesh::SerializationGuards::SerializeArrayChecked(Ar, CardBuildData, 61);
 }
 
 

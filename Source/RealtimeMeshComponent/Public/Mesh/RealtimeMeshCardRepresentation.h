@@ -10,9 +10,6 @@
 
 #include "RealtimeMeshCardRepresentation.generated.h"
 
-/**
- * 
- */
 USTRUCT(BlueprintType)
 struct REALTIMEMESHCOMPONENT_API FRealtimeMeshCardRepresentation
 {

@@ -7,13 +7,9 @@
 #include "RealtimeMeshExample_Simple_StreamBuilders.generated.h"
 
 /**
- * Builds the same triangle as HelloTriangle, but with the lower-level
- * per-stream TRealtimeMeshStreamBuilder instead of the all-in-one
- * TRealtimeMeshBuilderLocal. Shows that each buffer (position, tangents,
- * texcoords, color, triangles, poly groups) is an independent stream you can
- * wrap, reserve, and fill on its own — and that the "interface type" can differ
- * from the stored type (e.g. work in full-precision tangents while storing
- * packed ones).
+ * HelloTriangle built with one TRealtimeMeshStreamBuilder per stream instead of
+ * TRealtimeMeshBuilderLocal. Each buffer is an independent stream, and the type you
+ * work in can differ from the stored type (e.g. full-precision tangents stored packed).
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_StreamBuilders : public ARealtimeMeshExampleActor
@@ -24,5 +20,5 @@ public:
 	ARealtimeMeshExample_Simple_StreamBuilders();
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };

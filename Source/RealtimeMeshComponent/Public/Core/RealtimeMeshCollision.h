@@ -34,15 +34,19 @@ struct FRealtimeMeshCollisionConfiguration
 	UPROPERTY(Category="RealtimeMesh|Collision", EditAnywhere, BlueprintReadWrite)
 	bool bUseAsyncCook;
 
+	/** Has no effect. Kept so saved meshes and Blueprints that set it still load. */
 	UPROPERTY(Category="RealtimeMesh|Collision", EditAnywhere, BlueprintReadWrite)
 	bool bShouldFastCookMeshes;
 
+	/** Has no effect: collision triangles are double sided. Kept so saved meshes and Blueprints that set it still load. */
 	UPROPERTY(Category="RealtimeMesh|Collision", EditAnywhere, BlueprintReadWrite)
 	bool bFlipNormals;
 
+	/** Has no effect. Kept so saved meshes and Blueprints that set it still load. */
 	UPROPERTY(Category="RealtimeMesh|Collision", EditAnywhere, BlueprintReadWrite)
 	bool bDeformableMesh;
 
+	/** Has no effect: each buffer set's collision stays its own triangle mesh. Kept so saved meshes and Blueprints that set it still load. */
 	UPROPERTY(Category="RealtimeMesh|Collision", EditAnywhere, BlueprintReadWrite)
 	bool bMergeAllMeshes;
 	
@@ -165,11 +169,15 @@ struct FRealtimeMeshCookedConvexMeshData
 {
 private:
 	Chaos::FConvexPtr CookedMesh;
+	// Element transform baked into CookedMesh.
+	FVector CookedCenter;
+	FRotator CookedRotation;
 public:
-	FRealtimeMeshCookedConvexMeshData(const Chaos::FConvexPtr& InNonMirrored)
-		: CookedMesh(InNonMirrored) { }	
+	FRealtimeMeshCookedConvexMeshData(const Chaos::FConvexPtr& InNonMirrored, const FVector& InCenter = FVector::ZeroVector, const FRotator& InRotation = FRotator::ZeroRotator)
+		: CookedMesh(InNonMirrored), CookedCenter(InCenter), CookedRotation(InRotation) { }	
 	bool HasNonMirrored() const { return CookedMesh.IsValid(); }
 	auto GetNonMirrored() const { return CookedMesh; }
+	bool WasCookedWith(const FVector& Center, const FRotator& Rotation) const { return CookedCenter == Center && CookedRotation == Rotation; }
 };
 
 USTRUCT(BlueprintType)
@@ -179,21 +187,28 @@ struct FRealtimeMeshCollisionConvex : public FRealtimeMeshCollisionShape
 
 private:
 	TArray<FVector> Vertices;	
-	FBox BoundingBox;
+	// Bounds of Vertices, kept in step by the vertex setters.
+	FBox BoundingBox = FBox(ForceInit);
 	
 	mutable TSharedPtr<FRealtimeMeshCookedConvexMeshData> Cooked;
+
+	void OnVerticesChanged() { BoundingBox = FBox(Vertices.GetData(), Vertices.Num()); ReleaseCooked(); }
 	
 public:	
 	FRealtimeMeshCollisionConvex() = default;
 
-	void SetVertices(const TArray<FVector>& InVertices) { Vertices = InVertices; ReleaseCooked(); }
-	void SetVertices(TArray<FVector>&& InVertices) { Vertices = MoveTemp(InVertices); ReleaseCooked(); }
-	void ClearVertices() { Vertices.Empty(); ReleaseCooked(); }
+	void SetVertices(const TArray<FVector>& InVertices) { Vertices = InVertices; OnVerticesChanged(); }
+	void SetVertices(TArray<FVector>&& InVertices) { Vertices = MoveTemp(InVertices); OnVerticesChanged(); }
+	void ClearVertices() { Vertices.Empty(); OnVerticesChanged(); }
 	const TArray<FVector>& GetVertices() const { return Vertices; }
-	void EditVertices(const TFunctionRef<void(TArray<FVector>&)>& ProcessFunc) { ProcessFunc(Vertices); ReleaseCooked(); }
+	void EditVertices(const TFunctionRef<void(TArray<FVector>&)>& ProcessFunc) { ProcessFunc(Vertices); OnVerticesChanged(); }
 
-	bool NeedsCook() const { return !Cooked.IsValid(); }
-	bool HasCookedMesh() const { return Cooked.IsValid() && Cooked->HasNonMirrored(); }
+	/** Bounds of the hull's vertices; invalid (IsValid == 0) when there are none. */
+	const FBox& GetBoundingBox() const { return BoundingBox; }
+
+	// The cooked hull has Center/Rotation baked in, so changing either also needs a new cook.
+	bool NeedsCook() const { return !Cooked.IsValid() || !Cooked->WasCookedWith(Center, Rotation); }
+	bool HasCookedMesh() const { return !NeedsCook() && Cooked->HasNonMirrored(); }
 	TSharedPtr<FRealtimeMeshCookedConvexMeshData> GetCooked() const { return Cooked; }
 	void ReleaseCooked() const { Cooked.Reset(); }
 
@@ -202,14 +217,15 @@ public:
 };
 
 
-// Namespace-scope declarations so the export attribute is on the FIRST declaration: the
-// friend declarations inside FSimpleShapeSet (a template) are otherwise the first ones the
-// compiler sees, and a visibility attribute on a later redeclaration is ignored.
+// Declared here so the export attribute is on the first declaration; otherwise the friend
+// declarations in FSimpleShapeSet come first and a later visibility attribute is ignored.
 struct FRealtimeMeshSimpleGeometry;
 struct FRealtimeMeshComplexGeometry;
 REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshSimpleGeometry& SimpleGeometry);
 REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshComplexGeometry& ComplexGeometry);
 
+// Indices stay put across Remove at runtime, but saving compacts them, so a shape can load at a lower
+// index. Names survive save/load.
 template<typename ShapeType>
 struct FSimpleShapeSet
 {
@@ -274,10 +290,7 @@ public:
 	int32 Add(ShapeType&& NewShape)
 	{
 		const int32 NewIndex = Shapes.Add(MoveTemp(NewShape));
-		// NewShape.Name is read after MoveTemp above. This is intentional and safe: the
-		// only field read here is the FName Name, and FName is trivially copyable, so its move
-		// is a copy that leaves the source value intact. Reading it post-move yields the same
-		// name the moved-to element carries.
+		// Reading NewShape.Name after the move is safe: FName is trivially copyable.
 		AddToNameMap(NewShape.Name, NewIndex);
 		return NewIndex;
 	}
@@ -386,8 +399,7 @@ public:
 	bool IsEmpty() const { return Shapes.Num() == 0; }
 	int32 Num() const { return Shapes.Num(); }
 
-	// Collects the indices of every shape whose cook is stale. Only instantiated for shape types
-	// that expose NeedsCook() (convex hulls, collision meshes); the simpler shape types never call it.
+	// Only instantiated for shape types with NeedsCook() (convex hulls, collision meshes).
 	TArray<int32> GetMeshIDsNeedingCook() const
 	{
 		TArray<int32> MeshesNeedingCook;
@@ -442,16 +454,15 @@ struct REALTIMEMESHCOMPONENT_API FRealtimeMeshSimpleGeometry
 
 struct FRealtimeMeshCollisionMeshCookedUVData
 {
-	/** Index buffer, required to go from face index to UVs */
+	/** Maps face index to UVs. */
 	TArray<RealtimeMesh::TIndex3<int32>> Triangles;
-	/** Vertex positions, used to determine barycentric co-ords */
+	/** Used to compute barycentric coordinates. */
 	TArray<FVector3f> Positions;
-	/** UV channels for each vertex */
+	/** Per-vertex UVs, one array per channel. */
 	TArray<TArray<FVector2f>> TexCoords;
 	
 	void FillFromTriMesh(const struct FRealtimeMeshCollisionMesh& TriMeshCollisionData);
 	
-	/** Get resource size of UV info */
 	void GetResourceSizeEx(FResourceSizeEx& CumulativeResourceSize) const
 	{		
 		CumulativeResourceSize.AddDedicatedSystemMemoryBytes(Triangles.GetAllocatedSize());
@@ -563,8 +574,7 @@ struct REALTIMEMESHCOMPONENT_API FRealtimeMeshComplexGeometry
 	GENERATED_BODY()
 
 private:
-	// Public façade over an FSimpleShapeSet of collision meshes. The member is deliberately named
-	// `Meshes` so friend accessors (URealtimeMeshCollisionTools, the serializer) keep reaching it.
+	// Friends (URealtimeMeshCollisionTools, the serializer) access this member by name.
 	FSimpleShapeSet<FRealtimeMeshCollisionMesh> Meshes;
 
 public:
@@ -592,6 +602,17 @@ public:
 	bool Remove(FName MeshName) { return Meshes.Remove(MeshName); }
 
 	TArray<int32> GetMeshIDsNeedingCook() const { return Meshes.GetMeshIDsNeedingCook(); }
+
+	/** The index of every mesh, in increasing order. */
+	TArray<int32> GetMeshIDs() const
+	{
+		TArray<int32> IDs;
+		for (auto It = Meshes.CreateConstIterator(); It; ++It)
+		{
+			IDs.Add(It.GetIndex());
+		}
+		return IDs;
+	}
 
 	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshComplexGeometry& ComplexGeometry);
 	friend class URealtimeMeshCollisionTools;

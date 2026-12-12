@@ -2,19 +2,20 @@
 
 #include "Simple/RealtimeMeshExample_Simple_VertexColors.h"
 #include "RealtimeMeshSimple.h"
+#include "Mesh/RealtimeMeshBasicShapeTools.h"
 
 using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_VertexColors::ARealtimeMeshExample_Simple_VertexColors()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_VertexColors",
 		"URealtimeMeshSimple: four ways to author per-vertex colors (rainbow grid, RGB box, radial gradient, height gradient).");
 }
 
-void ARealtimeMeshExample_Simple_VertexColors::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_VertexColors::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 
 	// Use a material that reads the vertex color stream to see these.
@@ -30,54 +31,24 @@ void ARealtimeMeshExample_Simple_VertexColors::OnConstruction(const FTransform& 
 
 void ARealtimeMeshExample_Simple_VertexColors::CreateRainbowGrid(URealtimeMeshSimple* RealtimeMesh, const FVector3f& Offset)
 {
+	constexpr int32 GridSize = 10;
+
+	// A flat 150 x 150 grid of 10 x 10 cells.
 	FRealtimeMeshStreamSet StreamSet;
-	TRealtimeMeshBuilderLocal<uint16, FPackedNormal, FVector2DHalf, 1> Builder(StreamSet);
-	Builder.EnableTangents();
-	Builder.EnableTexCoords();
-	Builder.EnableColors();
+	URealtimeMeshBasicShapeTools::AppendGridMesh(StreamSet, FVector2f(75.0f, 75.0f), FIntPoint(GridSize, GridSize), FTransform3f(Offset));
 
-	const int32 GridSize = 10;
-	const float CellSize = 15.0f;
-	const float TotalSize = GridSize * CellSize;
-
-	TArray<int32> VertexIndices;
-	VertexIndices.SetNum((GridSize + 1) * (GridSize + 1));
-
-	for (int32 Y = 0; Y <= GridSize; Y++)
+	// Sweep the hue diagonally across it. The grid's vertices come in rows, so vertex Index is at
+	// column Index % (GridSize + 1) of row Index / (GridSize + 1).
+	TRealtimeMeshStreamBuilder<FColor> Colors(StreamSet.FindChecked(FRealtimeMeshStreams::Color));
+	for (int32 Index = 0; Index < Colors.Num(); Index++)
 	{
-		for (int32 X = 0; X <= GridSize; X++)
-		{
-			const float XPos = X * CellSize - TotalSize * 0.5f;
-			const float YPos = Y * CellSize - TotalSize * 0.5f;
-
-			const float Hue = ((float)X / GridSize + (float)Y / GridSize) * 0.5f;
-			const FLinearColor HSVColor(Hue * 360.0f, 1.0f, 1.0f);
-			const FColor VertexColor = HSVColor.HSVToLinearRGB().ToFColor(false);
-
-			const int32 VertexIndex = Builder.AddVertex(Offset + FVector3f(XPos, YPos, 0.0f))
-				.SetNormalAndTangent(FVector3f(0.0f, 0.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
-				.SetColor(VertexColor)
-				.SetTexCoord(FVector2f((float)X / GridSize, (float)Y / GridSize));
-
-			VertexIndices[Y * (GridSize + 1) + X] = VertexIndex;
-		}
+		const int32 X = Index % (GridSize + 1);
+		const int32 Y = Index / (GridSize + 1);
+		const float Hue = ((float)X / GridSize + (float)Y / GridSize) * 0.5f;
+		Colors.Set(Index, FLinearColor(Hue * 360.0f, 1.0f, 1.0f).HSVToLinearRGB().ToFColor(false));
 	}
 
-	for (int32 Y = 0; Y < GridSize; Y++)
-	{
-		for (int32 X = 0; X < GridSize; X++)
-		{
-			const int32 V0 = VertexIndices[Y * (GridSize + 1) + X];
-			const int32 V1 = VertexIndices[Y * (GridSize + 1) + (X + 1)];
-			const int32 V2 = VertexIndices[(Y + 1) * (GridSize + 1) + X];
-			const int32 V3 = VertexIndices[(Y + 1) * (GridSize + 1) + (X + 1)];
-
-			Builder.AddTriangle(V0, V2, V1);
-			Builder.AddTriangle(V1, V2, V3);
-		}
-	}
-
-	RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("RainbowGrid")), StreamSet);
+	RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("RainbowGrid")), MoveTemp(StreamSet));
 }
 
 void ARealtimeMeshExample_Simple_VertexColors::CreateRGBCornerBox(URealtimeMeshSimple* RealtimeMesh, const FVector3f& Offset)

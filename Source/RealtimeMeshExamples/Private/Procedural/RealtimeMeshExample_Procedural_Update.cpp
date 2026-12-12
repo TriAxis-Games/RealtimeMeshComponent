@@ -79,7 +79,7 @@ void ARealtimeMeshExample_Procedural_Update::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
-	URealtimeMeshProcedural* RealtimeMesh = Cast<URealtimeMeshProcedural>(GetRealtimeMeshComponent()->GetRealtimeMesh());
+	URealtimeMeshProcedural* RealtimeMesh = GetRealtimeMeshComponent()->TryGetRealtimeMeshAs<URealtimeMeshProcedural>();
 	if (!RealtimeMesh)
 	{
 		return;
@@ -90,7 +90,7 @@ void ARealtimeMeshExample_Procedural_Update::Tick(float DeltaTime)
 	TArray<FVector> Vertices;
 	ComputeGridVertices(AccumulatedTime, Vertices);
 
-	// Positions only — leave normals/UVs/colors/tangents untouched by passing empty arrays.
+	// Positions only. Empty arrays leave normals, UVs, colors and tangents untouched.
 	const TArray<FVector> EmptyNormals;
 	const TArray<FVector2D> EmptyUVs;
 	const TArray<FColor> EmptyColors;

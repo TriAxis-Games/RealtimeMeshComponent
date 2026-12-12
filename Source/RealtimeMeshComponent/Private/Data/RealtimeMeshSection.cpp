@@ -1,6 +1,7 @@
 ﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "Data/RealtimeMeshSection.h"
+#include "RealtimeMeshLockChecks.h"
 #include "Data/RealtimeMeshShared.h"
 #include "Data/RealtimeMeshData.h"
 #include "Data/RealtimeMeshUpdateBuilder.h"
@@ -16,32 +17,37 @@ namespace RealtimeMesh
 	{
 	}
 
-	FRealtimeMeshSectionGroupPtr FRealtimeMeshSection::GetSectionGroup(const FRealtimeMeshLockContext& LockContext) const
+	FRealtimeMeshBufferSetPtr FRealtimeMeshSection::GetBufferSet(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		if (const auto Mesh = Context->GetOwner())
 		{
-			return Mesh->GetSectionGroup(LockContext, Key);
+			return Mesh->GetBufferSet(LockContext, Key.BufferSet());
 		}
 		return nullptr;
 	}
 
 	FRealtimeMeshSectionConfig FRealtimeMeshSection::GetConfig(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Config;
 	}
 
 	FRealtimeMeshStreamRange FRealtimeMeshSection::GetStreamRange(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return StreamRange;
 	}
 
 	TOptional<FBoxSphereBounds3f> FRealtimeMeshSection::GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Bounds.Get();
 	}
 
 	void FRealtimeMeshSection::Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionConfig& InConfig, const FRealtimeMeshStreamRange& InRange)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Config = InConfig;
 		StreamRange = InRange;
 		Bounds.Reset();
@@ -55,41 +61,41 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSection::Reset(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Initialize(UpdateContext, FRealtimeMeshSectionConfig(), FRealtimeMeshStreamRange());
 	}
 
 	void FRealtimeMeshSection::SetOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext, const FBoxSphereBounds3f& InBounds)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.SetUserSetBounds(InBounds);
 		UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
 	}
 
 	void FRealtimeMeshSection::ClearOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearUserSetBounds();
 		UpdateContext.GetState().BoundsDirtyTree.Flag(Key);
 	}
 
 	void FRealtimeMeshSection::UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionConfig& InConfig)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateConfig(UpdateContext, [InConfig](FRealtimeMeshSectionConfig& ExistingConfig) { ExistingConfig = InConfig; });
 	}
 
 	void FRealtimeMeshSection::UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, TFunction<void(FRealtimeMeshSectionConfig&)> EditFunc)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		EditFunc(Config);
-
-		// ShouldRecreateProxyOnChange delegates to the parent section group and does not depend on
-		// this section's config, so editing Config cannot change its result — evaluate it once
-		// rather than pinning the mesh weak-ptr and re-navigating the tree twice.
-		const bool bShouldRecreateProxy = ShouldRecreateProxyOnChange(UpdateContext);
 
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddSectionTask(Key, [Config = Config](FRHICommandListBase& RHICmdList, FRealtimeMeshSectionProxy& Proxy)
 			{
 				Proxy.UpdateConfig(Config);
-			}, bShouldRecreateProxy);
+			});
 		}
 
 		UpdateContext.GetState().ConfigDirtyTree.Flag(Key);
@@ -97,6 +103,7 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshSection::UpdateStreamRange(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamRange& InRange)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (StreamRange == InRange)
 		{
 			return false;
@@ -109,7 +116,7 @@ namespace RealtimeMesh
 			ProxyBuilder->AddSectionTask(Key, [StreamRange = StreamRange](FRHICommandListBase& RHICmdList, FRealtimeMeshSectionProxy& Proxy)
 			{
 				Proxy.UpdateStreamRange(StreamRange);
-			}, ShouldRecreateProxyOnChange(UpdateContext));
+			});
 		}
 
 		UpdateContext.GetState().StreamRangeDirtyTree.Flag(Key);
@@ -119,11 +126,13 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSection::SetVisibility(FRealtimeMeshUpdateContext& UpdateContext, bool bIsVisible)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateConfig(UpdateContext, [bIsVisible](FRealtimeMeshSectionConfig& ExistingConfig) { ExistingConfig.bIsVisible = bIsVisible; });
 	}
 
 	void FRealtimeMeshSection::SetCastShadow(FRealtimeMeshUpdateContext& UpdateContext, bool bCastShadow)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateConfig(UpdateContext, [bCastShadow](FRealtimeMeshSectionConfig& ExistingConfig) { ExistingConfig.bCastsShadow = bCastShadow; });
 	}
 
@@ -136,7 +145,8 @@ namespace RealtimeMesh
 	}
 
 	void FRealtimeMeshSection::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddSectionTask(Key, [Config = Config, StreamRange = StreamRange](FRHICommandListBase& RHICmdList, FRealtimeMeshSectionProxy& Proxy)
@@ -144,17 +154,19 @@ namespace RealtimeMesh
 				Proxy.Reset();
 				Proxy.UpdateConfig(Config);
 				Proxy.UpdateStreamRange(StreamRange);
-			}, ShouldRecreateProxyOnChange(UpdateContext));
+			});
 		}
 	}
 
 	void FRealtimeMeshSection::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		
 	}
 
 	void FRealtimeMeshSection::MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearCachedValue();
 		if (!Bounds.HasUserSetBounds())
 		{
@@ -164,6 +176,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSection::UpdateCalculatedBounds(FRealtimeMeshUpdateContext& UpdateContext, TOptional<FBoxSphereBounds3f>& CalculatedBounds)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (CalculatedBounds)
 		{
 			Bounds.SetComputedBounds(*CalculatedBounds);
@@ -177,9 +190,12 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshSection::ShouldRecreateProxyOnChange(const FRealtimeMeshLockContext& LockContext) const
 	{
-		if (const auto ParentGroup = GetSectionGroup(LockContext))
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		if (const auto ParentGroup = GetBufferSet(LockContext))
 		{
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			return ParentGroup->ShouldRecreateProxyOnChange(LockContext);
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		}
 
 		return false;

@@ -10,62 +10,97 @@
 
 namespace RealtimeMesh
 {
+	/**
+	 * The segments a ray-tracing geometry is built from. They tile the index buffer from its start (the geometry's
+	 * index buffer offset is 0) up to the end of the last rendered section, in index order: one enabled segment per
+	 * rendered section and a disabled segment for every gap (indices of hidden or shadow-only sections, unused
+	 * indices). That keeps the D3D12 RHI's checks, which expect the segments' primitive counts to add up to the
+	 * geometry's total and every segment to lie within it, and a raw view offset that is a multiple of 16; Vulkan
+	 * builds a disabled segment with no primitives, as D3D12 does. Part of RMC's ray tracing, not an extension point.
+	 */
+	struct FRealtimeMeshRayTracingSectionLayout
+	{
+		enum class EResult : uint8
+		{
+			// Nothing to trace.
+			Empty,
+			// Two sections overlap, or a section starts between whole triangles: segments can't express that.
+			NotContiguous,
+			Ok,
+		};
+
+		// First index of the first rendered section and last index of the last one.
+		int32 MinIndex = 0;
+		int32 MaxIndex = 0;
+		// (FirstPrimitive, NumPrimitives) per segment, in index order, counted from the start of the index buffer.
+		TArray<TPair<int32, int32>> Segments;
+		// Per segment: false for a gap.
+		TArray<bool> SegmentEnabled;
+		// Per given section range: the segment it is, or INDEX_NONE for a range without a whole triangle.
+		TArray<int32> SectionSegments;
+
+		/** The geometry's primitive count: the end of the last segment. */
+		int32 GetTotalPrimitiveCount() const { return Segments.Num() ? Segments.Last().Key + Segments.Last().Value : 0; }
+
+		/**
+		 * Whether a geometry built from this layout keeps both RHIs' rules on 5.5-5.8: the segments start at primitive 0
+		 * and follow each other without gaps or overlaps (so their counts add up to the total and none passes it), each
+		 * has an enabled flag, every rendered section has its own enabled segment, and every enabled segment has a
+		 * section, so the gather hands the renderer one material per segment. OutError says which rule fails.
+		 */
+		REALTIMEMESHCOMPONENT_API bool Validate(FString* OutError = nullptr) const;
+
+		/**
+		 * For each segment, the section (an index into the ranges given to Compute) whose mesh batch it is drawn with:
+		 * its own, or for a gap the nearest section before it (after it for a leading gap). The renderer wants one
+		 * material per segment; a gap's is never hit. Empty without sections.
+		 */
+		REALTIMEMESHCOMPONENT_API TArray<int32> GetSegmentMaterialSections() const;
+
 #if RHI_RAYTRACING
-	// ============================================================================================
-	// PROXY-F11 — the single invalidation contract for the ray-tracing BLAS.
-	//
-	// There are exactly two ways the acceleration structure can go out of sync with the mesh, and
-	// each has ONE trigger. This is the authoritative enumeration; the code paths below implement it
-	// and nothing else may rebuild the BLAS:
-	//
-	//   1. A geometry-affecting *structural* change  →  full rebuild (BuildRayTracingGeometryFromPlan).
-	//      Detected by the signature below differing from LastRayTracingSignature. Captured triggers:
-	//        - position or index buffer OBJECT replaced (grow/realloc)   → PositionBuffer/IndexBuffer
-	//        - a stream reinstalled at the same address (RegisterGPUStream) → StreamGeneration bump
-	//        - the active-section segment set / ranges changed (incl. a
-	//          visibility toggle or a contiguity flip)                   → Segments / MinIndex / MaxIndex
-	//        - vertex count changed                                      → PositionNumVertices
-	//        - ray tracing toggled globally                              → bRayTracingEnabled
-	//      A config/material-only edit touches NONE of these → identical signature → the rebuild is
-	//      skipped and the existing geometry (and its RayTracing draw-mask flag) is reused.
-	//
-	//   2. An in-place Position *contents* write (the allocation-light fast path)  →  refresh in place
-	//      (RefreshRayTracingGeometryInPlace: a rebuild request on the SAME geometry object).
-	//      This deliberately CANNOT be caught by the signature — the FRHIBuffer object, segments, and
-	//      generation are all unchanged; only the bytes moved. So it is an explicit trigger, not a
-	//      compare. Because it changes no signature field, LastRayTracingSignature still describes the
-	//      refreshed geometry afterward (coherent by construction — see RefreshRayTracingGeometryInPlace).
-	//      In-place writes to non-Position streams (color/texcoord/...) leave the geometry valid and
-	//      need no refresh; index CONTENTS can never be updated in place at all
-	//      (FRealtimeMeshIndexBuffer inherits CanUpdateInPlace()==false), so any index change always
-	//      falls back to the publish path and is caught by case 1.
-	//
-	// The struct itself is the identity of the inputs case 1 builds from. Kept intentionally
-	// lightweight (raw pointers, no ref-counting) so it can be cached cheaply and copied across COW
-	// clones.
-	// ============================================================================================
+		/** Sets the initializer's index buffer offset (0), total primitive count and segments; the buffers are the caller's. */
+		REALTIMEMESHCOMPONENT_API void FillGeometryInitializer(FRayTracingGeometryInitializer& OutInitializer) const;
+
+		/**
+		 * The rules the RHIs check on a triangle geometry's initializer on 5.5-5.8 (D3D12RayTracing.cpp: the segments'
+		 * counts add up to the total, every segment lies within it, a raw view offset is a multiple of 16 bytes;
+		 * Vulkan needs the index offsets aligned to the index size), plus what the renderer checks of the instance: one
+		 * material per segment. Segments must also be in order and not overlap. OutError says which rule fails.
+		 */
+		static REALTIMEMESHCOMPONENT_API bool ValidateGeometryInitializer(const FRayTracingGeometryInitializer& Initializer, int32 IndexStride, int32 NumMaterials, FString* OutError = nullptr);
+#endif
+
+		// SectionRanges are the rendered sections' index ranges in emission order; ranges without a whole triangle
+		// are ignored.
+		static REALTIMEMESHCOMPONENT_API EResult Compute(TConstArrayView<FRealtimeMeshStreamRange> SectionRanges, FRealtimeMeshRayTracingSectionLayout& OutLayout);
+	};
+
+#if RHI_RAYTRACING
+	// Ray-tracing BLAS invalidation. Only two things may rebuild it:
+	//   1. Structural change: this signature differs from LastRayTracingSignature, so do a full rebuild
+	//      (BuildRayTracingGeometryFromPlan). Config/material-only edits leave the signature identical
+	//      and the existing geometry is reused.
+	//   2. In-place Position contents write: the signature can't see it (same buffer, only the bytes
+	//      changed), so the fast path calls RefreshRayTracingGeometryInPlace explicitly. Other streams
+	//      don't affect the BLAS, and index buffers never update in place, so index changes hit case 1.
+	// Cheap to cache and copy across COW clones (raw pointers, no ref-counting).
 	struct FRealtimeMeshRayTracingBuildSignature
 	{
-		// Raw FRHIBuffer pointers are identity keys, NOT ownership. This is safe against ABA
-		// address recycling: the cached FRayTracingGeometry's FRayTracingGeometryInitializer
-		// holds FBufferRHIRefs to these same buffers (see BuildRayTracingGeometryFromPlan), so
-		// while a signature is live its buffers are kept alive and their addresses cannot be
-		// reused underneath us. A ref-counted pointer here would instead keep dead buffers alive
-		// past their natural lifetime — deliberately avoided.
+		// Identity keys, not ownership. No ABA risk: the cached geometry's initializer holds refs to
+		// these buffers, so their addresses can't be reused while the signature is live.
 		const FRHIBuffer* PositionBuffer = nullptr;
 		const FRHIBuffer* IndexBuffer = nullptr;
 		int32 PositionNumVertices = 0;
 		int32 MinIndex = 0;
 		int32 MaxIndex = 0;
-		// H2: a stream object can be reinstalled at the same address with new GPU-written contents
-		// (RegisterGPUStream), which pointer identity alone would miss. This counter — bumped on
-		// every stream install/reinstall/remove — disambiguates that from a true no-op.
+		// Catches a stream reinstalled at the same address (RegisterGPUStream), which pointer identity misses.
 		uint32 StreamGeneration = 0;
-		// H3: ray tracing can be toggled globally; when off the build is skipped entirely.
 		bool bRayTracingEnabled = false;
-		// One (FirstPrimitive, NumPrimitives) per emitted segment, in emission order — captures
-		// the active-section set, their ranges, and the contiguity decision.
+		// (FirstPrimitive, NumPrimitives) per segment, in index order (FRealtimeMeshRayTracingSectionLayout).
 		TArray<TPair<int32, int32>> Segments;
+		TArray<bool> SegmentEnabled;
+		// The segment of each rendered section of the buffer set, in the order the LOD's ray tracing entries list them.
+		TArray<int32> SectionSegments;
 
 		bool operator==(const FRealtimeMeshRayTracingBuildSignature& Other) const
 		{
@@ -76,18 +111,30 @@ namespace RealtimeMesh
 				&& MaxIndex == Other.MaxIndex
 				&& StreamGeneration == Other.StreamGeneration
 				&& bRayTracingEnabled == Other.bRayTracingEnabled
-				&& Segments == Other.Segments;
+				&& Segments == Other.Segments
+				&& SegmentEnabled == Other.SegmentEnabled
+				&& SectionSegments == Other.SectionSegments;
 		}
 		bool operator!=(const FRealtimeMeshRayTracingBuildSignature& Other) const { return !(*this == Other); }
 
-		// A signature may short-circuit a rebuild only if it actually described a built geometry.
-		// The empty / no-geometry case has null buffers and never matches, so it never skips.
+		/** The segment layout this signature records. */
+		FRealtimeMeshRayTracingSectionLayout GetLayout() const
+		{
+			FRealtimeMeshRayTracingSectionLayout Layout;
+			Layout.MinIndex = MinIndex;
+			Layout.MaxIndex = MaxIndex;
+			Layout.Segments = Segments;
+			Layout.SegmentEnabled = SegmentEnabled;
+			Layout.SectionSegments = SectionSegments;
+			return Layout;
+		}
+
+		// Only a signature of an actually built geometry may skip a rebuild.
 		bool DescribesBuiltGeometry() const { return PositionBuffer != nullptr && IndexBuffer != nullptr && Segments.Num() > 0; }
 	};
 
-	// Transient per-call working set: the live streams to build from plus the lightweight
-	// Signature to cache afterward. Holds TSharedPtrs, so it MUST stay a local — never cache this
-	// (it would pin buffers); cache Signature instead.
+	// Per-call working set. Keep it local: it holds TSharedPtrs that would pin buffers. Cache Signature instead.
+	// Part of RMC's ray tracing, not an extension point.
 	struct FRealtimeMeshRayTracingBuildPlan
 	{
 		bool bShouldGenerate = false;
@@ -106,43 +153,29 @@ namespace RealtimeMesh
 		TSharedPtr<FRealtimeMeshVertexFactory> VertexFactory;
 		FRealtimeMeshStreamProxyMap Streams;
 #if RHI_RAYTRACING
-		// Held via TSharedPtr so a cloned snapshot can share the workspace's most
-		// recently-built ray tracing geometry. The workspace allocates a new TSharedPtr
-		// whenever it rebuilds — see BuildRayTracingGeometryFromPlan — leaving previous
-		// snapshots pointing at the prior geometry until they're released.
+		// Shared with clones; a rebuild allocates a new one so older snapshots keep the prior geometry.
 		TSharedPtr<FRayTracingGeometry> RayTracingGeometry;
 #endif
 
 		FRealtimeMeshDrawMask DrawMask;
 		bool bVertexFactoryDirty;
+		// PositionPrev was written since the last UpdateCachedState; the new factory gets a frame stamp.
+		bool bPrevPositionWritten = false;
+		// Reset since the last UpdateCachedState: the LOD's render lists have to be built again.
+		bool bLayoutChanged = false;
 
-		// PROXY-F11: bumped whenever a stream's underlying GPU buffer object is installed,
-		// reinstalled, or removed (CreateOrUpdateStream / RegisterGPUStream / RemoveStream). Feeds
-		// the ray-tracing build signature so a same-address buffer reinstall with new contents is
-		// not mistaken for a no-op. Copied across Clone (COW).
+		// Bumped on every stream install, reinstall or removal; feeds the ray-tracing build signature.
 		uint32 StreamGeneration = 0;
 #if RHI_RAYTRACING
-		// Identity of the inputs the current RayTracingGeometry was built from. Compared each batch
-		// to decide whether the BLAS actually needs rebuilding. Copied across Clone and cleared in
-		// Reset — both critical: every batch COWs a touched buffer set off the published snapshot,
-		// so without carrying this the compare would never match and the skip would never fire.
+		// Inputs the current RayTracingGeometry was built from. Must be copied by Clone (every batch
+		// works on a clone, so otherwise the rebuild would never be skipped) and cleared in Reset.
 		FRealtimeMeshRayTracingBuildSignature LastRayTracingSignature;
+		uint32 NumInPlaceRayTracingRefreshes = 0;
 #endif
 
-		// Weak ref to the LOD that owns this buffer set. After the flattening pass,
-		// sections live on the LOD rather than inside the BS; the BS-level helpers
-		// CreateSectionIfNotExists / RemoveSection / GetSection forward through this
-		// pointer so existing builder code keeps working without rewriting every
-		// callsite. Set by FRealtimeMeshLODProxy::CreateBufferSetIfNotExists on
-		// creation, and re-wired to the owning LOD whenever this BS is COW'd
-		// (FRealtimeMeshLODProxy::FindMutableBufferSet / UpdateCachedState).
-		//
-		// PROXY-F13: a BS shared UNCHANGED into a newer LOD version is NOT re-anchored
-		// — FRealtimeMeshLODProxy::Clone only shallow-copies the TCowPtr array, so the
-		// anchor keeps pointing at the older LOD version and goes stale once that
-		// version dies. The forwarders below ensure() and safely no-op on a dead
-		// anchor rather than silently mis-resolving; callers should reach sections
-		// through the live LOD, where they actually live.
+		// Owning LOD, for the deprecated section forwarders below. Re-wired whenever this buffer set is copied
+		// on write, but a buffer set shared unchanged into a newer LOD version still points at the older
+		// one and can go stale. The forwarders ensure() and no-op then.
 		TWeakPtr<FRealtimeMeshLODProxy> ParentLOD;
 
 	public:
@@ -150,16 +183,8 @@ namespace RealtimeMesh
 		virtual ~FRealtimeMeshBufferSetProxy();
 
 		/**
-		 * Produce an independent clone for COW. Section storage is on the LOD
-		 * post-flattening, so the BS clone is a shallow copy of BS-level state
-		 * only. The Streams map is shallow-shared (each stream is a TSharedPtr
-		 * to an immutable GPU buffer). VertexFactory is also shared by pointer;
-		 * the draft allocates a fresh factory before reinitialization (see
-		 * UpdateCachedState) so older versions keep referencing a stable factory.
-		 * RayTracingGeometry uses TSharedPtr similarly. ParentLOD is left null
-		 * here and re-wired by FRealtimeMeshLODProxy::Clone (or by step 1 of
-		 * LOD::UpdateCachedState if the BS was COW'd indirectly via a section
-		 * touch).
+		 * Shallow copy for COW: streams, vertex factory and ray-tracing geometry are shared (the draft
+		 * allocates a new vertex factory before reinitializing). ParentLOD is left null for the LOD to re-wire.
 		 */
 		TSharedRef<FRealtimeMeshBufferSetProxy> Clone() const;
 
@@ -170,12 +195,23 @@ namespace RealtimeMesh
 		TSharedPtr<FRealtimeMeshVertexFactory> GetVertexFactory() const { return VertexFactory; }
 		FRealtimeMeshDrawMask GetDrawMask() const { return DrawMask; }
 
+		/** Reset since the last UpdateCachedState. */
+		bool HasLayoutChanged() const { return bLayoutChanged; }
+
+		UE_DEPRECATED(5.8, "Sections live on the LOD: use FRealtimeMeshLODProxy::GetSection.")
 		FRealtimeMeshSectionProxyConstPtr GetSection(const FRealtimeMeshSectionKey& SectionKey) const;
 		TSharedPtr<FRealtimeMeshGPUBuffer> GetStream(const FRealtimeMeshStreamKey& StreamKey) const;
 		void GetStreamKeys(TArray<FRealtimeMeshStreamKey>& OutKeys) const { Streams.GetKeys(OutKeys); }
 
 #if RHI_RAYTRACING
 		const FRayTracingGeometry* GetRayTracingGeometry() const { return RayTracingGeometry.Get(); }
+
+		/** The layout the ray tracing geometry was built with: its segments and the segment of each rendered section. */
+		const FRealtimeMeshRayTracingBuildSignature& GetRayTracingBuildSignature() const { return LastRayTracingSignature; }
+
+		// In-place Position writes that left the current geometry with a BLAS build pending (newly
+		// requested, or one already queued that will see the new positions).
+		uint32 GetNumInPlaceRayTracingRefreshes() const { return NumInPlaceRayTracingRefreshes; }
 #endif
 
 		FRayTracingGeometry* GetRayTracingGeometry();
@@ -184,63 +220,60 @@ namespace RealtimeMesh
 
 		void UpdateConfig(const FRealtimeMeshBufferSetConfig& NewConfig);
 
-		// These forward to the parent LOD where sections actually live.
+		// Forward to the parent LOD, where sections live.
+		UE_DEPRECATED(5.8, "Sections live on the LOD: use FRealtimeMeshLODProxy::CreateSectionIfNotExists (from a LOD task).")
 		void CreateSectionIfNotExists(const FRealtimeMeshSectionKey& SectionKey);
+		UE_DEPRECATED(5.8, "Sections live on the LOD: use FRealtimeMeshLODProxy::RemoveSection (from a LOD task).")
 		void RemoveSection(const FRealtimeMeshSectionKey& SectionKey);
 
-		void CreateOrUpdateStream(FRHICommandListBase& RHICmdList, const FRealtimeMeshSectionGroupStreamUpdateDataRef& InStream);
+		void CreateOrUpdateStream(FRHICommandListBase& RHICmdList, const FRealtimeMeshBufferSetStreamUpdateDataRef& InStream);
 
-		// In-place fast update of an existing stream's GPU contents over the given element
-		// range, without reallocating the RHI buffer or reinitializing the vertex factory.
-		// CanUpdateStreamInPlace reports eligibility (stream present, dynamic, matching
-		// layout, same element count, range in bounds); UpdateStreamInPlace performs it and
-		// returns false if it couldn't. The caller must have already confirmed this buffer
-		// set's proxy node is uniquely owned (see FRealtimeMeshProxy::
-		// FindUniqueBufferSetForInPlace) so the write cannot leak into a published snapshot.
-		bool CanUpdateStreamInPlace(const FRealtimeMeshSectionGroupStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements) const;
-		bool UpdateStreamInPlace(FRHICommandListBase& RHICmdList, const FRealtimeMeshSectionGroupStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements);
+		// Overwrite a row range of an existing stream without reallocating or reinitializing the vertex
+		// factory. Requires a CPU-writable stream with matching layout and row count, whose GPU buffer
+		// nothing but this buffer set holds. The caller must have confirmed this buffer set is uniquely owned
+		// (FRealtimeMeshProxy::FindUniqueBufferSetForInPlace), so the write can't leak into another version.
+		bool CanUpdateStreamInPlace(const FRealtimeMeshBufferSetStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements) const;
+		bool UpdateStreamInPlace(FRHICommandListBase& RHICmdList, const FRealtimeMeshBufferSetStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements);
 
-		// Adopt a pre-built GPU-only stream. The caller supplies the FBufferRHIRef
-		// (typically produced by a compute shader or other GPU pipeline); the proxy
-		// wraps it in the appropriate FRealtimeMeshGPUBuffer subclass and registers
-		// it in the Streams map alongside CPU-uploaded streams. No CPU bytes are
-		// copied. The well-known stream keys (Position/Tangents/TexCoords/Color and
-		// the index streams) will flow through the default vertex factory. Custom
-		// user keys are stored but not consumed by the default factory.
+		// Adopt a GPU-built buffer (e.g. from a compute shader) as a stream; no CPU copy. Only the
+		// well-known stream keys are consumed by the default vertex factory; custom keys are just stored.
 		void RegisterGPUStream(FRHICommandListBase& RHICmdList, const TSharedRef<FRealtimeMeshGPUStream>& InStream);
 
 		void RemoveStream(const FRealtimeMeshStreamKey& StreamKey);
 
-		bool InitializeMeshBatch(FMeshBatch& MeshBatch, FRealtimeMeshResourceReferenceList& Resources, bool bIsLocalToWorldDeterminantNegative, bool bWantsDepthOnly) const;
+		/**
+		 * Fills the batch's buffer set state. bIsLocalToWorldDeterminantNegative: the transform mirrors, so the batch
+		 * draws with a reversed-winding index buffer when the vertex factory has one and with reversed culling otherwise.
+		 * Resources is unused: the drawn version keeps everything a batch refers to alive. Call it before the section's
+		 * InitializeMeshBatch, which reads the index buffer it sets. The scene proxy then sets the pass flags, shadow
+		 * casting and screen sizes from the section's draw mask and its LOD.
+		 */
+		bool InitializeMeshBatch(FMeshBatch& MeshBatch, FRealtimeMeshResourceReferenceList& Resources, bool bIsLocalToWorldDeterminantNegative) const;
 
-		// Handles VertexFactory / RayTracingGeometry / DrawMask only — the per-section
-		// state and per-group active-section bookkeeping are driven from the LOD's
-		// UpdateCachedState, which calls SetDrawMaskFromActiveSections.
+		UE_DEPRECATED(5.8, "Depth-only index buffers are not used for rendering: bWantsDepthOnly is ignored. Use the overload without it.")
+		bool InitializeMeshBatch(FMeshBatch& MeshBatch, FRealtimeMeshResourceReferenceList& Resources, bool bIsLocalToWorldDeterminantNegative, bool bWantsDepthOnly) const
+		{
+			return InitializeMeshBatch(MeshBatch, Resources, bIsLocalToWorldDeterminantNegative);
+		}
+
+		// Buffer-set-level state only; section state is driven by the LOD via SetDrawMaskFromActiveSections.
 		void UpdateCachedState(FRHICommandListBase& RHICmdList);
 		void Reset();
 
-		// Called by FRealtimeMeshLODProxy::UpdateCachedState after it has computed the
-		// list of active sections belonging to this group.
+		// Called by the LOD's UpdateCachedState with this buffer set's active sections.
 		void SetDrawMaskFromActiveSections(FRHICommandListBase& RHICmdList, const TArray<int32>& ActiveSectionIndices, const TArray<TCowPtr<FRealtimeMeshSectionProxy>>& AllSections);
 
 	protected:
 #if RHI_RAYTRACING
-		// Derive the ray-tracing build plan (segments + identity signature) from the current active
-		// sections and streams. Single source of truth: both the rebuild-skip gate and the actual
-		// build consume the same computed segment set, so the signature cannot drift from the build.
+		// Both the rebuild-skip check and the build use this plan, so the signature can't drift from the build.
 		FRealtimeMeshRayTracingBuildPlan ComputeRayTracingBuildPlan(const TArray<int32>& ActiveSectionIndices, const TArray<TCowPtr<FRealtimeMeshSectionProxy>>& AllSections) const;
-		// Build the BLAS from a precomputed plan (or clear it if the plan generates nothing).
-		// Returns true if a geometry was built. This is case 1 of the invalidation contract
-		// (structural change → full rebuild, new geometry object).
+		// Case 1 of the invalidation contract: builds new geometry, or clears it if the plan generates
+		// nothing. Returns true if a geometry was built.
 		bool BuildRayTracingGeometryFromPlan(FRHICommandListBase& RHICmdList, const FRealtimeMeshRayTracingBuildPlan& Plan);
 
-		// Case 2 of the invalidation contract: re-run the BLAS build against the CURRENT contents of
-		// the SAME position buffer, without allocating a new geometry. The single definition of the
-		// in-place "Position contents changed" refresh — the allocation-light fast path calls this
-		// instead of duplicating the geometry-manager request. Keeps LastRayTracingSignature coherent
-		// by construction (it touches no field the signature captures). No-op before UE 5.5, where the
-		// geometry-manager rebuild-request API does not exist.
-		void RefreshRayTracingGeometryInPlace();
+		// Case 2 of the invalidation contract: rebuild the same geometry from the current position
+		// contents. Leaves LastRayTracingSignature valid.
+		void RefreshRayTracingGeometryInPlace(FRHICommandListBase& RHICmdList);
 #endif
 	};
 }

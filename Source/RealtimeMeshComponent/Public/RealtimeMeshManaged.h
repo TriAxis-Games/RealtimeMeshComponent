@@ -21,10 +21,8 @@ class URealtimeMeshManaged;
 namespace RealtimeMesh
 {
 	/**
-	 * Section base for "managed" meshes (Simple, Procedural). Carries the per-section
-	 * complex-collision-enabled flag and the dirty-on-change collision plumbing
-	 * that both leaves need; leaves still override FinalizeUpdate to compute bounds
-	 * from their own vertex storage.
+	 * Section base for managed meshes (Simple, Procedural): per-section complex-collision flag
+	 * and collision dirty tracking.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshSectionManaged : public FRealtimeMeshSection
 	{
@@ -48,18 +46,11 @@ namespace RealtimeMesh
 
 
 	/**
-	 * BufferSet base for managed meshes. Owns a CPU-side FRealtimeMeshStreamSet
-	 * and all the generic plumbing around it: GPU upload on InitializeProxy,
-	 * Reset, Serialize, stream lookup, stream CRUD, complex-collision walk over
-	 * each section's contribution. Leaves add their own flavor on top:
-	 *   - FRealtimeMeshBufferSetSimple adds the PolyGroup auto-section hooks.
-	 *   - Procedural has no additions and uses this base directly.
+	 * BufferSet base for managed meshes. Keeps the CPU copy of every stream (in Streams), which its uploads to the
+	 * GPU share rather than copy.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshBufferSetManaged : public FRealtimeMeshBufferSet
 	{
-	protected:
-		FRealtimeMeshStreamSet Streams;
-
 	public:
 		FRealtimeMeshBufferSetManaged(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshBufferSetKey& InKey)
 			: FRealtimeMeshBufferSet(InContext, InKey)
@@ -70,10 +61,8 @@ namespace RealtimeMesh
 		virtual const FRealtimeMeshStream* GetStream(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshStreamKey StreamKey) const;
 
 		/**
-		 * Deep-copies the authoritative CPU stream set (optionally only DesiredStreams) into
-		 * OutStreams while the caller holds the mesh lock. This is the safe capture pattern for
-		 * off-thread consumers (serialization, net sync): copy under the guard, process the copy
-		 * outside it.
+		 * Deep-copies the CPU stream set (optionally only DesiredStreams) under the caller's lock.
+		 * Off-thread consumers should copy under the guard and process the copy outside it.
 		 */
 		void CopyStreams(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshStreamSet& OutStreams,
 						 const TSet<FRealtimeMeshStreamKey>& DesiredStreams = TSet<FRealtimeMeshStreamKey>()) const
@@ -85,10 +74,8 @@ namespace RealtimeMesh
 		virtual void RemoveStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey) override;
 
 		/**
-		 * Managed-tier counterpart of FRealtimeMeshBufferSet::FastUpdateStream: first refreshes the
-		 * authoritative CPU copy in Streams (which GetStream, collision extraction, serialization and
-		 * proxy re-initialization all read), then queues the in-place GPU update. Callers that have
-		 * already mutated Streams in place (like Simple's EditMeshData) should call the base directly.
+		 * Replaces the CPU copy of the stream in Streams, then queues the in-place GPU update. Callers that already
+		 * changed Streams in place (like Simple's EditMeshData) call CommitStreamEdit instead.
 		 * Hides (does not override) the non-virtual base method.
 		 */
 		void FastUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream, const FInt32Range& ElementRange);
@@ -99,15 +86,49 @@ namespace RealtimeMesh
 		virtual void Reset(FRealtimeMeshUpdateContext& UpdateContext) override;
 		virtual bool Serialize(FArchive& Ar) override;
 
+		/**
+		 * This buffer set's complex collision. Collision rebuilds call it for buffer sets that changed (their streams,
+		 * or their sections' collision flag, range or material slot) or that InvalidateCollision marked, and keep its
+		 * answer for the others, also for buffer sets with no section that has the collision flag. An override that
+		 * builds collision from anything else calls InvalidateCollision when that changes.
+		 */
 		virtual bool GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshCollisionMesh& CollisionMesh) const;
+
+		/** Makes the next collision rebuild call GenerateComplexCollision on this buffer set again. */
+		void InvalidateCollision(FRealtimeMeshUpdateContext& UpdateContext) const;
+
+	protected:
+		/**
+		 * Motion vectors: once a buffer set has PositionPrev, it holds the positions from before the latest
+		 * position update, and incoming PositionPrev data is ignored while it matches Position in size.
+		 * OldPositions (what Streams held before the update) becomes PositionPrev and is uploaded (in place when bInPlace),
+		 * sharing the CPU copy's rows; after a vertex count change the new positions are used instead, so that update
+		 * shows no motion. No-op without PositionPrev, and on 5.5, which has no deformation motion vectors.
+		 */
+		void TakePreviousPositions(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& OldPositions, bool bInPlace);
+
+		/** True when PositionPrev exists and matches Position in size and layout (RMC maintains it). */
+		bool HasMaintainedPreviousPositions() const;
+
+		/** A copy of the positions, for TakePreviousPositions after an in-place edit; unset without PositionPrev. */
+		UE_DEPRECATED(5.8, "Use SharePositionsForPreviousPositions, which doesn't copy.")
+		TOptional<FRealtimeMeshStream> CopyPositionsForPreviousPositions() const;
+
+		/**
+		 * The positions before an in-place edit, for TakePreviousPositions (through TakeStream): shared, so the edit
+		 * copies the positions it changes instead. Null without PositionPrev or without positions (or on 5.5).
+		 */
+		TSharedPtr<const FRealtimeMeshStream> SharePositionsForPreviousPositions() const;
+
+		/**
+		 * The stream a shared reference from FRealtimeMeshStreamSet::Share holds: moved out when the reference is the
+		 * only one, copied otherwise. Only for references from Share, whose streams are never created const.
+		 */
+		static void TakeStream(TSharedPtr<const FRealtimeMeshStream>&& Stream, FRealtimeMeshStream& OutStream);
 	};
 
 
-	/**
-	 * LOD base for managed meshes. Implements the per-LOD complex-collision walk
-	 * that gathers each section group's contribution via the BufferSetManaged
-	 * virtual.
-	 */
+	/** LOD base for managed meshes; gathers complex collision from each buffer set. */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshLODManaged : public FRealtimeMeshLOD
 	{
 	public:
@@ -116,7 +137,9 @@ namespace RealtimeMesh
 		{
 		}
 
-		virtual bool GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& ComplexGeometry) const;
+		// The collision of every buffer set in this LOD. Collision rebuilds don't call it (they ask each buffer set and
+		// keep the answers), so it can't be overridden: override FRealtimeMeshBufferSetManaged::GenerateComplexCollision.
+		virtual bool GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& ComplexGeometry) const final;
 	};
 
 
@@ -125,21 +148,29 @@ namespace RealtimeMesh
 	struct FRealtimeMeshManagedCollisionGroupDirtySet
 	{
 	private:
-		TSet<FRealtimeMeshBufferSetKey> DirtyCollisionSectionGroups;
+		TSet<FRealtimeMeshBufferSetKey> DirtyCollisionBufferSets;
 	public:
-		void Flag(const FRealtimeMeshBufferSetKey& SectionGroup)
+		void Flag(const FRealtimeMeshBufferSetKey& BufferSet)
 		{
-			DirtyCollisionSectionGroups.Add(SectionGroup);
+			DirtyCollisionBufferSets.Add(BufferSet);
 		}
 
-		bool IsDirty(const FRealtimeMeshBufferSetKey& SectionGroup) const
+		bool IsDirty(const FRealtimeMeshBufferSetKey& BufferSet) const
 		{
-			return DirtyCollisionSectionGroups.Contains(SectionGroup);
+			return DirtyCollisionBufferSets.Contains(BufferSet);
 		}
 
 		bool HasAnyDirty() const
 		{
-			return !DirtyCollisionSectionGroups.IsEmpty();
+			return !DirtyCollisionBufferSets.IsEmpty();
+		}
+
+		void ForEach(TFunctionRef<void(const FRealtimeMeshBufferSetKey&)> Visitor) const
+		{
+			for (const FRealtimeMeshBufferSetKey& BufferSet : DirtyCollisionBufferSets)
+			{
+				Visitor(BufferSet);
+			}
 		}
 	};
 
@@ -148,12 +179,12 @@ namespace RealtimeMesh
 		FRealtimeMeshManagedCollisionGroupDirtySet CollisionGroupDirtySet;
 	};
 
+	struct FRealtimeMeshManagedCollisionState;
+
 
 	/**
-	 * Data-layer base for managed meshes. Owns collision, Nanite, distance-field,
-	 * and Lumen card storage plus the collision-dirty plumbing — everything that's
-	 * shared by Simple's StreamSet-flavored API and Procedural's PMC-parity API.
-	 * Leaves provide the section/buffer-set storage representation.
+	 * Data-layer base for managed meshes. Owns collision, Nanite, distance-field and Lumen card
+	 * storage; leaves provide the section/buffer-set storage.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshManaged : public FRealtimeMesh
 	{
@@ -164,35 +195,39 @@ namespace RealtimeMesh
 
 		mutable TSharedPtr<TPromise<ERealtimeMeshCollisionUpdateResult>> PendingCollisionPromise;
 
-		// Nanite resource-sharing: the single live, InitResources'd instance for this mesh. Held by
-		// TSharedPtr so every published proxy version pins the same GPU registration by refcount bump
-		// (no per-recreate deep clone; streamed-in detail pages survive proxy recreates). The custom
-		// deleter (ReleaseResources + RT-deferred delete) fires when the last reference drops.
+		// Bumped (under the write lock) whenever SimpleGeometry or ComplexGeometry changes, so a cook
+		// started from a copy is only kept on the stored geometry if it is still the same.
+		uint64 CollisionGeometryRevision = 0;
+		// Bumped (under the write lock) whenever CollisionConfig is set.
+		uint64 CollisionConfigRevision = 0;
+
+		// The single live, initialized Nanite instance. Shared so every proxy version pins the same GPU
+		// registration (streamed-in pages survive proxy recreates); the custom deleter releases it on last ref.
 		TSharedPtr<FRealtimeMeshNaniteResources> NaniteResources;
-		// API-L8: DistanceField / CardRepresentation are held as ref-counted immutable
-		// snapshots (copy-on-write). The setters allocate a fresh snapshot and swap it
-		// in; the game thread never mutates a live snapshot, so a proxy task that
-		// captured an older snapshot stays valid until the proxy is recreated. Proxy
-		// recreates therefore just bump the refcount instead of deep-copying the payload.
+		// Immutable copy-on-write snapshots: setters swap in a new one and never mutate a live one,
+		// so proxy tasks holding an older snapshot stay valid.
 		TSharedRef<const FRealtimeMeshDistanceField> DistanceField;
 		TSharedPtr<const FRealtimeMeshCardRepresentation> CardRepresentation;
 
-	public:
-		FRealtimeMeshManaged(const FRealtimeMeshContextRef& InContext)
-			: FRealtimeMesh(InContext)
-			, NaniteResources()
-			, DistanceField(MakeShared<const FRealtimeMeshDistanceField>())
-		{
-		}
+	private:
+		// Per buffer set collision kept between rebuilds, what changed since the last one, and the rebuild in flight.
+		TSharedRef<FRealtimeMeshManagedCollisionState> CollisionState;
 
-		// Defined out-of-line (RealtimeMeshManaged.cpp) so the last-ref drop can route
-		// PendingCollisionPromise fulfilment onto the game thread (API-L7).
+	public:
+		FRealtimeMeshManaged(const FRealtimeMeshContextRef& InContext);
+
+		// Fulfils any PendingCollisionPromise on the game thread.
 		virtual ~FRealtimeMeshManaged() override;
 
 		FRealtimeMeshCollisionConfiguration GetCollisionConfig() const;
 		TFuture<ERealtimeMeshCollisionUpdateResult> SetCollisionConfig(const FRealtimeMeshCollisionConfiguration& InCollisionConfig);
 		FRealtimeMeshSimpleGeometry GetSimpleGeometry() const;
 		TFuture<ERealtimeMeshCollisionUpdateResult> SetSimpleGeometry(const FRealtimeMeshSimpleGeometry& InSimpleGeometry);
+		/**
+		 * A number that changes whenever the collision configuration, the simple geometry or the custom complex
+		 * geometry may have changed, so an observer can skip comparing them while it stays the same.
+		 */
+		uint64 GetCollisionRevision() const;
 
 		bool HasCustomComplexMeshGeometry() const { return ComplexGeometry.NumMeshes() > 0; }
 		TFuture<ERealtimeMeshCollisionUpdateResult> ClearCustomComplexMeshGeometry();
@@ -206,13 +241,8 @@ namespace RealtimeMesh
 		void SetNaniteResources(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshNaniteResourcesPtr&& InNaniteResources);
 		virtual void ClearNaniteResources(FRealtimeMeshUpdateContext& UpdateContext) override;
 
-		// API-L8: read-lock-held callback accessor replacing the old GetDistanceField()
-		// that leaked a reference past its read guard (TOCTOU). Mirrors the sibling
-		// ProcessCustomComplexMeshGeometry pattern (lock taken internally).
-		// ProcessFunc MUST NOT retain the reference beyond the callback (it is only valid
-		// for the duration of the call, under the held read lock), and MUST NOT call any
-		// write/edit API on this mesh from inside the callback: a read->write lock upgrade
-		// while the read lock is held is a hard check() in the lock guard.
+		// Runs ProcessFunc under the mesh read lock. ProcessFunc must not retain the reference, and must
+		// not call any write API on this mesh (a read->write lock upgrade is a hard check()).
 		void ProcessDistanceField(TFunctionRef<void(const FRealtimeMeshDistanceField&)> ProcessFunc) const;
 		virtual void SetDistanceField(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshDistanceField&& InDistanceField) override;
 		virtual void ClearDistanceField(FRealtimeMeshUpdateContext& UpdateContext) override;
@@ -221,7 +251,10 @@ namespace RealtimeMesh
 		virtual void SetCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshCardRepresentation&& InCardRepresentation) override;
 		virtual void ClearCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext) override;
 
-		virtual bool GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& OutComplexGeometry) const;
+		// The custom complex geometry and LOD 0's buffer set collision. Collision rebuilds don't call it (they ask each
+		// buffer set and keep the answers), so it can't be overridden: override
+		// FRealtimeMeshBufferSetManaged::GenerateComplexCollision, or set custom complex geometry.
+		virtual bool GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& OutComplexGeometry) const final;
 
 		virtual void InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext) const override;
 
@@ -231,12 +264,14 @@ namespace RealtimeMesh
 
 		virtual bool Serialize(FArchive& Ar, URealtimeMesh* Owner) override;
 
-		// Type-tier factory overrides. The Managed tier uses its own Section /
-		// BufferSet / LOD subclasses and its own UpdateState.
 		virtual FRealtimeMeshSectionRef     CreateSection(const FRealtimeMeshSectionKey& InKey) const override;
-		virtual FRealtimeMeshSectionGroupRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const override;
+		[[nodiscard]] virtual FRealtimeMeshBufferSetRef CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const override;
 		virtual FRealtimeMeshLODRef         CreateLOD(const FRealtimeMeshLODKey& InKey) const override;
 		virtual FRealtimeMeshUpdateStateRef CreateUpdateState() const override;
+
+	private:
+		// Asks for a collision rebuild at the end of the frame. The caller holds the write lock.
+		void RequestCollisionRebuild_AssumesLocked() const;
 
 	protected:
 		void MarkCollisionDirtyNoCallback() const;
@@ -245,6 +280,12 @@ namespace RealtimeMesh
 		virtual void ProcessEndOfFrameUpdates() override;
 
 		friend class ::URealtimeMeshManaged;
+		friend struct FRealtimeMeshManagedCollisionAccess;
+
+	public:
+		// Final, so a subclass that still overrides the old factory name fails to compile instead of being skipped.
+		UE_DEPRECATED(5.8, "Override CreateBufferSet instead.")
+		virtual FRealtimeMeshBufferSetRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const override final { return CreateBufferSet(InKey); }
 	};
 }
 
@@ -254,10 +295,8 @@ DECLARE_DYNAMIC_DELEGATE_OneParam(FRealtimeMeshManagedCollisionCompletionCallbac
 
 
 /**
- * UObject-layer base for managed RMC subclasses (Simple, Procedural). Lifts the
- * "we own the data lifecycle for you" Blueprint surface: collision,
- * Nanite/DistanceField/CardRepresentation, section-state wrappers, section/group
- * removal. Concrete leaves add their own geometry-population API on top.
+ * UObject base for managed meshes (Simple, Procedural), which own the mesh data lifecycle:
+ * collision, distance field, cards and section state. Leaves add their own geometry API.
  */
 UCLASS(Abstract)
 class REALTIMEMESHCOMPONENT_API URealtimeMeshManaged : public URealtimeMesh
@@ -265,19 +304,16 @@ class REALTIMEMESHCOMPONENT_API URealtimeMeshManaged : public URealtimeMesh
 	GENERATED_UCLASS_BODY()
 
 protected:
-	/* Should the underlying FRealtimeMesh data be written into this object's
-	 * asset bytes when serialized? Only Managed-tier meshes (Simple, Procedural)
-	 * have asset-stored data to gate; non-Managed leaves (Constructed/Factory)
-	 * generate their data at runtime and don't need this. */
+	/* Whether the mesh data is saved into this object's asset bytes. */
 	uint32 bShouldSerializeMeshData : 1;
 
 public:
 	TSharedRef<RealtimeMesh::FRealtimeMeshManaged> GetManagedMeshData() const { return StaticCastSharedRef<RealtimeMesh::FRealtimeMeshManaged>(GetMesh()); }
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	bool ShouldSerializeMeshData() const { return bShouldSerializeMeshData; }
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	void SetShouldSerializeMeshData(bool bNewShouldSerializeMeshData) { bShouldSerializeMeshData = bNewShouldSerializeMeshData; }
 
 	virtual void Serialize(FArchive& Ar) override;
@@ -285,83 +321,90 @@ public:
 	TFuture<ERealtimeMeshProxyUpdateStatus> CreateSection(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config,
 															const FRealtimeMeshStreamRange& StreamRange, bool bShouldCreateCollision = false);
 
+	/* Replaces the section's config and sets its collision flag (off unless bShouldCreateCollision is true). */
 	TFuture<ERealtimeMeshProxyUpdateStatus> UpdateSectionConfig(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config, bool bShouldCreateCollision = false);
+	/* Replaces the section's config and leaves its collision flag as it is. */
+	TFuture<ERealtimeMeshProxyUpdateStatus> UpdateSectionConfigKeepCollision(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config);
 	TFuture<ERealtimeMeshProxyUpdateStatus> UpdateSectionRange(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshStreamRange& StreamRange);
+
+	/* Replaces a buffer set's config (draw type, compute writable, ray tracing geometry). */
+	TFuture<ERealtimeMeshProxyUpdateStatus> UpdateBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& Config);
 
 
 	TArray<FRealtimeMeshLODKey> GetLODs() const;
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	TArray<FRealtimeMeshBufferSetKey> GetBufferSets(const FRealtimeMeshLODKey& LODKey) const;
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (DeprecatedFunction, DeprecationMessage = "Use GetBufferSets"))
-	TArray<FRealtimeMeshBufferSetKey> GetSectionGroups(const FRealtimeMeshLODKey& LODKey) const;
+	/* Whether the buffer set exists. False when its LOD doesn't exist. */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "BufferSetKey"))
+	bool HasBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey) const;
+
+	/* Whether the section exists. False when its buffer set or LOD doesn't exist. */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "SectionKey"))
+	bool HasSection(const FRealtimeMeshSectionKey& SectionKey) const;
 
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="CreateSection", meta = (AutoCreateRefTerm = "Config, StreamRange, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="CreateSection", meta = (AutoCreateRefTerm = "Config, StreamRange, OnComplete"))
 	void CreateSection(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config,
 								 const FRealtimeMeshStreamRange& StreamRange, bool bShouldCreateCollision, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="UpdateSectionConfig", meta = (AutoCreateRefTerm = "SectionKey, bShouldCreateCollision, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="UpdateSectionConfig", meta = (AutoCreateRefTerm = "SectionKey, bShouldCreateCollision, OnComplete"))
 	void UpdateSectionConfig(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config, bool bShouldCreateCollision,
 									   const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	/* Replaces the section's config and leaves its collision flag as it is. */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="UpdateSectionConfigKeepCollision", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
+	void UpdateSectionConfigKeepCollision(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config, const FRealtimeMeshManagedCompletionCallback& OnComplete);
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="UpdateBufferSetConfig", meta = (AutoCreateRefTerm = "BufferSetKey, Config, OnComplete"))
+	void UpdateBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& Config, const FRealtimeMeshManagedCompletionCallback& OnComplete);
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "BufferSetKey"))
+	FRealtimeMeshBufferSetConfig GetBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey) const;
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	TArray<FRealtimeMeshSectionKey> GetSectionsInBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (DeprecatedFunction, DeprecationMessage = "Use GetSectionsInBufferSet"))
-	TArray<FRealtimeMeshSectionKey> GetSectionsInGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey);
 
-
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="RemoveSection", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="RemoveSection", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
 	void RemoveSection(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="RemoveBufferSet", meta = (AutoCreateRefTerm = "BufferSetKey, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="RemoveBufferSet", meta = (AutoCreateRefTerm = "BufferSetKey, OnComplete"))
 	void RemoveBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="RemoveSectionGroup", meta = (AutoCreateRefTerm = "SectionGroupKey, OnComplete", DeprecatedFunction, DeprecationMessage = "Use RemoveBufferSet"))
-	void RemoveSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (AutoCreateRefTerm = "SectionKey"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "SectionKey"))
 	FRealtimeMeshSectionConfig GetSectionConfig(const FRealtimeMeshSectionKey& SectionKey) const;
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (AutoCreateRefTerm = "SectionKey"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "SectionKey"))
 	bool IsSectionVisible(const FRealtimeMeshSectionKey& SectionKey) const;
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> SetSectionVisibility(const FRealtimeMeshSectionKey& SectionKey, bool bIsVisible);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="SetSectionVisibility", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="SetSectionVisibility", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
 	void SetSectionVisibility(const FRealtimeMeshSectionKey& SectionKey, bool bIsVisible, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (AutoCreateRefTerm = "SectionKey"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "SectionKey"))
 	bool IsSectionCastingShadow(const FRealtimeMeshSectionKey& SectionKey) const;
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> SetSectionCastShadow(const FRealtimeMeshSectionKey& SectionKey, bool bCastShadow);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="SetSectionCastShadow", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="SetSectionCastShadow", meta = (AutoCreateRefTerm = "SectionKey, OnComplete"))
 	void SetSectionCastShadow(const FRealtimeMeshSectionKey& SectionKey, bool bCastShadow, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> RemoveSection(const FRealtimeMeshSectionKey& SectionKey);
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> RemoveBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey);
 
-	UE_DEPRECATED(5.7, "Renamed to RemoveBufferSet to match the BufferSet terminology")
-	TFuture<ERealtimeMeshProxyUpdateStatus> RemoveSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey) { return RemoveBufferSet(SectionGroupKey); }
 
-
-	// API-L8: callback accessor invoked while the mesh read lock is held. Replaces the
-	// former GetDistanceField() that returned a reference whose read guard was already
-	// released (TOCTOU). Not BlueprintCallable, so it can safely be a callback.
-	// ProcessFunc MUST NOT retain the reference beyond the callback (it is only valid for
-	// the duration of the call, under the held read lock), and MUST NOT call any write/edit
-	// API on this mesh from inside the callback: a read->write lock upgrade while the read
-	// lock is held is a hard check() in the lock guard.
+	// Runs ProcessFunc under the mesh read lock. ProcessFunc must not retain the reference, and must
+	// not call any write API on this mesh (a read->write lock upgrade is a hard check()).
 	void ProcessDistanceField(TFunctionRef<void(const FRealtimeMeshDistanceField&)> ProcessFunc) const;
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> SetDistanceField(FRealtimeMeshDistanceField&& InDistanceField);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (AutoCreateRefTerm = "OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "OnComplete"))
 	void SetDistanceField(const FRealtimeMeshDistanceField& DistanceField, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> ClearDistanceField();
@@ -370,12 +413,12 @@ public:
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> SetCardRepresentation(FRealtimeMeshCardRepresentation&& InCardRepresentation);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", meta = (AutoCreateRefTerm = "OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (AutoCreateRefTerm = "OnComplete"))
 	void SetCardRepresentation(const FRealtimeMeshCardRepresentation& CardRepresentation, const FRealtimeMeshManagedCompletionCallback& OnComplete);
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> ClearCardRepresentation();
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	bool HasCustomComplexMeshGeometry() const;
 
 	TFuture<ERealtimeMeshCollisionUpdateResult> ClearCustomComplexMeshGeometry();
@@ -384,22 +427,37 @@ public:
 	void ProcessCustomComplexMeshGeometry(TFunctionRef<void(const FRealtimeMeshComplexGeometry&)> ProcessFunc) const;
 	TFuture<ERealtimeMeshCollisionUpdateResult> EditCustomComplexMeshGeometry(TFunctionRef<void(FRealtimeMeshComplexGeometry&)> EditFunc);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	FRealtimeMeshCollisionConfiguration GetCollisionConfig() const;
 
 	TFuture<ERealtimeMeshCollisionUpdateResult> SetCollisionConfig(const FRealtimeMeshCollisionConfiguration& InCollisionConfig);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="SetCollisionConfig", meta = (AutoCreateRefTerm = "OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="SetCollisionConfig", meta = (AutoCreateRefTerm = "OnComplete"))
 	void SetCollisionConfig(const FRealtimeMeshCollisionConfiguration& InCollisionConfig, const FRealtimeMeshManagedCollisionCompletionCallback& OnComplete);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	FRealtimeMeshSimpleGeometry GetSimpleGeometry() const;
 
 	TFuture<ERealtimeMeshCollisionUpdateResult> SetSimpleGeometry(const FRealtimeMeshSimpleGeometry& InSimpleGeometry);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh", DisplayName="SetSimpleGeometry", meta = (AutoCreateRefTerm = "OnComplete"))
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="SetSimpleGeometry", meta = (AutoCreateRefTerm = "OnComplete"))
 	void SetSimpleGeometry(const FRealtimeMeshSimpleGeometry& InSimpleGeometry, const FRealtimeMeshManagedCollisionCompletionCallback& OnComplete);
 
 	virtual void PostDuplicate(bool bDuplicateForPIE) override;
 	virtual void PostLoad() override;
+
+
+	// Deprecated names.
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (DeprecatedFunction, DeprecationMessage = "Use GetBufferSets"))
+	TArray<FRealtimeMeshBufferSetKey> GetSectionGroups(const FRealtimeMeshLODKey& LODKey) const;
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", meta = (DeprecatedFunction, DeprecationMessage = "Use GetSectionsInBufferSet"))
+	TArray<FRealtimeMeshSectionKey> GetSectionsInGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey);
+
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh", DisplayName="RemoveSectionGroup", meta = (AutoCreateRefTerm = "SectionGroupKey, OnComplete", DeprecatedFunction, DeprecationMessage = "Use RemoveBufferSet"))
+	void RemoveSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshManagedCompletionCallback& OnComplete);
+
+	UE_DEPRECATED(5.7, "Renamed to RemoveBufferSet to match the BufferSet terminology")
+	TFuture<ERealtimeMeshProxyUpdateStatus> RemoveSectionGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey) { return RemoveBufferSet(SectionGroupKey); }
 };

@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
+// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "RealtimeMeshLibrary.h"
 #include "RealtimeMeshSimple.h"
@@ -26,9 +26,9 @@ FRealtimeMeshBufferSetKey URealtimeMeshBlueprintFunctionLibrary::MakeBufferSetKe
 	return FRealtimeMeshBufferSetKey::Create(LODKey, BufferSetIndex);
 }
 
-FRealtimeMeshBufferSetKey URealtimeMeshBlueprintFunctionLibrary::MakeBufferSetKeyNamed(const FRealtimeMeshLODKey& LODKey, FName GroupName)
+FRealtimeMeshBufferSetKey URealtimeMeshBlueprintFunctionLibrary::MakeBufferSetKeyNamed(const FRealtimeMeshLODKey& LODKey, FName BufferSetName)
 {
-	return FRealtimeMeshBufferSetKey::Create(LODKey, GroupName);
+	return FRealtimeMeshBufferSetKey::Create(LODKey, BufferSetName);
 }
 
 FRealtimeMeshBufferSetKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionGroupKeyUnique(const FRealtimeMeshLODKey& LODKey)
@@ -46,24 +46,29 @@ FRealtimeMeshBufferSetKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionGrou
 	return MakeBufferSetKeyNamed(LODKey, GroupName);
 }
 
-FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyUnique(const FRealtimeMeshBufferSetKey& SectionGroupKey)
+FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyUnique(const FRealtimeMeshBufferSetKey& BufferSetKey)
 {
-	return FRealtimeMeshSectionKey::CreateUnique(SectionGroupKey);
+	return FRealtimeMeshSectionKey::CreateUnique(BufferSetKey);
 }
 
-FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyIndexed(const FRealtimeMeshBufferSetKey& SectionGroupKey, int32 SectionIndex)
+FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyIndexed(const FRealtimeMeshBufferSetKey& BufferSetKey, int32 SectionIndex)
 {
-	return FRealtimeMeshSectionKey::Create(SectionGroupKey, SectionIndex);
+	return FRealtimeMeshSectionKey::Create(BufferSetKey, SectionIndex);
 }
 
-FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyNamed(const FRealtimeMeshBufferSetKey& SectionGroupKey, FName SectionName)
+FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyNamed(const FRealtimeMeshBufferSetKey& BufferSetKey, FName SectionName)
 {
-	return FRealtimeMeshSectionKey::Create(SectionGroupKey, SectionName);
+	return FRealtimeMeshSectionKey::Create(BufferSetKey, SectionName);
+}
+
+FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyForPolyGroup(const FRealtimeMeshBufferSetKey& BufferSetKey, int32 PolyGroup)
+{
+	return FRealtimeMeshSectionKey::CreateForPolyGroup(BufferSetKey, PolyGroup);
 }
 
 FRealtimeMeshSectionKey URealtimeMeshBlueprintFunctionLibrary::MakeSectionKeyForPolygonGroup(const FRealtimeMeshBufferSetKey& SectionGroupKey, int32 PolygonGroup)
 {
-	return FRealtimeMeshSectionKey::CreateForPolyGroup(SectionGroupKey, PolygonGroup);
+	return MakeSectionKeyForPolyGroup(SectionGroupKey, PolygonGroup);
 }
 
 void URealtimeMeshBlueprintFunctionLibrary::BreakLODKey(const FRealtimeMeshLODKey& LODKey, int32& LODIndex)
@@ -96,12 +101,14 @@ FRealtimeMeshStreamKey URealtimeMeshBlueprintFunctionLibrary::GetCommonStreamKey
 		return FRealtimeMeshStreams::Color;
 	case ERealtimeMeshCommonStream::Triangles:
 		return FRealtimeMeshStreams::Triangles;
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	case ERealtimeMeshCommonStream::DepthOnlyTriangles:
 		return FRealtimeMeshStreams::DepthOnlyTriangles;
 	case ERealtimeMeshCommonStream::PolyGroups:
 		return FRealtimeMeshStreams::PolyGroups;
 	case ERealtimeMeshCommonStream::DepthOnlyPolyGroups:
 		return FRealtimeMeshStreams::DepthOnlyPolyGroups;
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	default:
 		return FRealtimeMeshStreamKey();
 	}

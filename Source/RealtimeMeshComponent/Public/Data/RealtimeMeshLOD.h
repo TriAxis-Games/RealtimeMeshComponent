@@ -13,7 +13,7 @@ namespace RealtimeMesh
 	protected:
 		const FRealtimeMeshContextRef Context;
 		const FRealtimeMeshLODKey Key;
-		TSet<FRealtimeMeshSectionGroupRef, FRealtimeMeshBufferSetRefKeyFuncs> SectionGroups;
+		TSet<FRealtimeMeshBufferSetRef, FRealtimeMeshBufferSetRefKeyFuncs> BufferSets;
 		FRealtimeMeshLODConfig Config;
 		FRealtimeMeshBounds Bounds;
 
@@ -22,38 +22,37 @@ namespace RealtimeMesh
 		virtual ~FRealtimeMeshLOD() = default;
 
 		const FRealtimeMeshLODKey& GetKey(const FRealtimeMeshLockContext& LockContext) const { return Key; }
-		bool HasSectionGroups(const FRealtimeMeshLockContext& LockContext) const;
+		bool HasBufferSets(const FRealtimeMeshLockContext& LockContext) const;
 		
 		FRealtimeMeshLODConfig GetConfig(const FRealtimeMeshLockContext& LockContext) const { return Config; }
 
-		template <typename SectionGroupType>
-		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+		template <typename BufferSetType>
+		TSharedPtr<BufferSetType> GetBufferSetAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& BufferSetKey) const
 		{
-			return StaticCastSharedPtr<SectionGroupType>(GetSectionGroup(LockContext, SectionGroupKey));
+			return StaticCastSharedPtr<BufferSetType>(GetBufferSet(LockContext, BufferSetKey));
 		}
 
-		FRealtimeMeshSectionGroupPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const;
+		FRealtimeMeshBufferSetPtr GetBufferSet(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& BufferSetKey) const;
 
 		
-		template<typename SectionGroupType, typename FuncType>
-		void ProcessSectionGroupsAs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
+		template<typename BufferSetType, typename FuncType>
+		void ProcessBufferSetsAs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
-			// The LockContext parameter's contract is that the guard is already held, so this
-			// only asserts it (debug builds) rather than re-acquiring the recursive lock.
+			// LockContext means the guard is already held; this only asserts it in debug builds.
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context->GetGuard());
-			for (TSharedPtr<const FRealtimeMeshBufferSet> SectionGroup : SectionGroups)
+			for (const auto& BufferSet : BufferSets)
 			{
-				::Invoke(ProcessFunc, *StaticCastSharedPtr<const SectionGroupType>(SectionGroup));
+				::Invoke(ProcessFunc, static_cast<const BufferSetType&>(*BufferSet));
 			}
 		}
 
 		template<typename FuncType>
-		void ProcessSectionGroups(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
+		void ProcessBufferSets(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context->GetGuard());
-			for (TSharedPtr<const FRealtimeMeshBufferSet> SectionGroup : SectionGroups)
+			for (const auto& BufferSet : BufferSets)
 			{
-				::Invoke(ProcessFunc, *SectionGroup);
+				::Invoke(ProcessFunc, static_cast<const FRealtimeMeshBufferSet&>(*BufferSet));
 			}
 		}
 
@@ -61,24 +60,69 @@ namespace RealtimeMesh
 		
 		TOptional<FBoxSphereBounds3f> GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const;
 
+		// Replaces the config and clears the bounds; buffer sets stay. Flags no dirty tree.
 		void Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshLODConfig& InConfig);
 		void Reset(FRealtimeMeshUpdateContext& UpdateContext);
 
 		void UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshLODConfig& InConfig);
 
-		void CreateOrUpdateSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshBufferSetConfig& InConfig);
-		void RemoveSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey);
+		void CreateOrUpdateBufferSet(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& InConfig);
+		void RemoveBufferSet(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& BufferSetKey);
 
 		bool Serialize(FArchive& Ar);
 
 		void InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext);
 
-		TSet<FRealtimeMeshBufferSetKey> GetSectionGroupKeys(const FRealtimeMeshLockContext& LockContext) const;
+		TSet<FRealtimeMeshBufferSetKey> GetBufferSetKeys(const FRealtimeMeshLockContext& LockContext) const;
 
 		void FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext);
 
 	protected:
 
 		void MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext);
+
+	public:
+		UE_DEPRECATED(5.8, "Use CreateOrUpdateBufferSet.")
+		void CreateOrUpdateSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshBufferSetConfig& InConfig)
+		{
+			CreateOrUpdateBufferSet(UpdateContext, SectionGroupKey, InConfig);
+		}
+
+		UE_DEPRECATED(5.8, "Use RemoveBufferSet.")
+		void RemoveSectionGroup(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) { RemoveBufferSet(UpdateContext, SectionGroupKey); }
+
+		UE_DEPRECATED(5.8, "Use GetBufferSetKeys.")
+		TSet<FRealtimeMeshBufferSetKey> GetSectionGroupKeys(const FRealtimeMeshLockContext& LockContext) const { return GetBufferSetKeys(LockContext); }
+
+		UE_DEPRECATED(5.8, "Use HasBufferSets.")
+		bool HasSectionGroups(const FRealtimeMeshLockContext& LockContext) const { return HasBufferSets(LockContext); }
+
+		UE_DEPRECATED(5.8, "Use GetBufferSet.")
+		FRealtimeMeshBufferSetPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const { return GetBufferSet(LockContext, SectionGroupKey); }
+
+		template <typename SectionGroupType>
+		UE_DEPRECATED(5.8, "Use GetBufferSetAs.")
+		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+		{
+			return GetBufferSetAs<SectionGroupType>(LockContext, SectionGroupKey);
+		}
+
+		template<typename SectionGroupType, typename FuncType>
+		UE_DEPRECATED(5.8, "Use ProcessBufferSetsAs.")
+		void ProcessSectionGroupsAs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
+		{
+			ProcessBufferSetsAs<SectionGroupType>(LockContext, MoveTemp(ProcessFunc));
+		}
+
+		template<typename FuncType>
+		UE_DEPRECATED(5.8, "Use ProcessBufferSets.")
+		void ProcessSectionGroups(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
+		{
+			ProcessBufferSets(LockContext, MoveTemp(ProcessFunc));
+		}
+
+	protected:
+		UE_DEPRECATED(5.8, "Use BufferSets.")
+		TSet<FRealtimeMeshBufferSetRef, FRealtimeMeshBufferSetRefKeyFuncs>& SectionGroups = BufferSets;
 	};
 }

@@ -219,13 +219,13 @@ public:
 	const RealtimeMesh::FRealtimeMeshStreamSet& GetStreamSet() const { const_cast<URealtimeMeshStreamSet*>(this)->EnsureInitialized(); return *Streams; }
 	RealtimeMesh::FRealtimeMeshStreamSet Consume();
 	
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	virtual void AddStream(URealtimeMeshStream* Stream);
 
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	virtual void RemoveStream(const FRealtimeMeshStreamKey& StreamKey);
 
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	virtual void Reset()
 	{
 		Streams.Reset();
@@ -293,10 +293,10 @@ public:
 	URealtimeMeshLocalBuilder* DisableTexCoords();
 
 
-	UFUNCTION(BlueprintCallable, Category="RealtimeMesh|MeshData")
+	UFUNCTION(BlueprintCallable, Category="RealtimeMesh|MeshData", meta = (DeprecatedFunction, DeprecationMessage = "Depth-only triangles are not used for rendering: the stream is only stored and serialized."))
 	URealtimeMeshLocalBuilder* EnableDepthOnlyTriangles(bool bUse32BitIndices = false);
 
-	UFUNCTION(BlueprintCallable, Category="RealtimeMesh|MeshData")
+	UFUNCTION(BlueprintCallable, Category="RealtimeMesh|MeshData", meta = (DeprecatedFunction, DeprecationMessage = "Depth-only triangles are not used for rendering: the stream is only stored and serialized."))
 	URealtimeMeshLocalBuilder* DisableDepthOnlyTriangles();
 
 
@@ -352,36 +352,36 @@ class URealtimeMeshStreamPool : public UObject
 	GENERATED_BODY()
 public:
 	/** @return an available URealtimeMeshStream from the pool (possibly allocating a new stream) */
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API URealtimeMeshStream* RequestStream(const FRealtimeMeshStreamKey& StreamKey, ERealtimeMeshSimpleStreamType StreamType, int32 NumElements);
 
 	/** Release a URealtimeMeshStream returned by RequestStream() back to the pool */
-	UFUNCTION(BlueprintCallable, Category = "Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API void ReturnStream(URealtimeMeshStream* Stream);
 
-	/** @return an available URealtimeMeshStreamSet from the pool (possibly allocating a new stream) */
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	/** @return an available URealtimeMeshStreamSet from the pool (possibly allocating a new one) */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API URealtimeMeshStreamSet* RequestStreamSet();
 
 	/** Release a URealtimeMeshStreamSet returned by RequestStreamSet() back to the pool */
-	UFUNCTION(BlueprintCallable, Category = "Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API void ReturnStreamSet(URealtimeMeshStreamSet* StreamSet);
 
-	/** @return an available RealtimeMeshLocalBuilder from the pool (possibly allocating a new stream) */
-	UFUNCTION(BlueprintCallable, Category="Realtime Mesh")
+	/** @return an available URealtimeMeshLocalBuilder from the pool (possibly allocating a new one) */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API URealtimeMeshLocalBuilder* RequestMeshBuilder();
 
 	/** Release a URealtimeMeshLocalBuilder returned by RequestMeshBuilder() back to the pool */
-	UFUNCTION(BlueprintCallable, Category = "Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API void ReturnMeshBuilder(URealtimeMeshLocalBuilder* Builder);
 
 	
 	/** Release all Streams/StreamSets/Builders back to the pool */
-	UFUNCTION(BlueprintCallable, Category = "Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API void ReturnAllStreams();
 
 	/** Release all Streams/StreamSets/Builders back to the pool and allow them to be garbage collected */
-	UFUNCTION(BlueprintCallable, Category = "Realtime Mesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|MeshData")
 	REALTIMEMESHCOMPONENT_API void FreeAllStreams();
 
 
@@ -402,11 +402,11 @@ protected:
 	UPROPERTY()
 	TArray<TObjectPtr<URealtimeMeshStreamSet>> AllCreatedStreamSets;
 	
-	/** StreamSets in the pool that are available */
+	/** Builders in the pool that are available */
 	UPROPERTY()
 	TArray<TObjectPtr<URealtimeMeshLocalBuilder>> CachedBuilders;
 
-	/** All stream sets the pool has allocated */
+	/** All builders the pool has allocated */
 	UPROPERTY()
 	TArray<TObjectPtr<URealtimeMeshLocalBuilder>> AllCreatedBuilders;
 };

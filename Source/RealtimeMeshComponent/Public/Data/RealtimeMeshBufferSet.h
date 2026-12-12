@@ -17,7 +17,9 @@ namespace RealtimeMesh
 		const FRealtimeMeshContextRef Context;
 		const FRealtimeMeshBufferSetKey Key;
 
-		TSet<FRealtimeMeshStreamKey> Streams;
+		// The streams this buffer set has. Buffer sets that keep a CPU copy (managed meshes) keep their rows here; the
+		// others keep each stream's key and layout, with no rows.
+		FRealtimeMeshStreamSet Streams;
 		TSet<FRealtimeMeshSectionRef, FRealtimeMeshSectionRefKeyFuncs> Sections;
 		FRealtimeMeshBufferSetConfig Config;
 		FRealtimeMeshBounds Bounds;
@@ -48,12 +50,11 @@ namespace RealtimeMesh
 		template<typename SectionType, typename FuncType>
 		void ProcessSectionsAs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
-			// The LockContext parameter's contract is that the guard is already held, so this
-			// only asserts it (debug builds) rather than re-acquiring the recursive lock.
+			// LockContext means the guard is already held; this only asserts it in debug builds.
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context->GetGuard());
-			for (TSharedPtr<const FRealtimeMeshSection> Section : Sections)
+			for (const auto& Section : Sections)
 			{
-				::Invoke(ProcessFunc, *StaticCastSharedPtr<const SectionType>(Section));
+				::Invoke(ProcessFunc, static_cast<const SectionType&>(*Section));
 			}
 		}
 
@@ -61,7 +62,7 @@ namespace RealtimeMesh
 		void ProcessSections(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context->GetGuard());
-			for (FRealtimeMeshSectionRef Section : Sections)
+			for (const auto& Section : Sections)
 			{
 				::Invoke(ProcessFunc, *Section);
 			}
@@ -69,6 +70,7 @@ namespace RealtimeMesh
 
 		
 
+		// Replaces the config and removes every section; streams stay.
 		void Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetConfig& InConfig);
 		virtual void Reset(FRealtimeMeshUpdateContext& UpdateContext);
 
@@ -76,33 +78,19 @@ namespace RealtimeMesh
 		void ClearOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext);
 
 
-		/**
-		 * @brief Update the config for this section group
-		 * @param UpdateContext Update context used for this operation
-		 * @param InConfig New section group config
-		 */
 		void UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshBufferSetConfig& InConfig);
 
-		/**
-		 * @brief Edits the config for this section group using the specified function
-		 * @param UpdateContext Update context used for this operation
-		 * @param EditFunc Function to call to edit the config
-		 */
+		/** Edits the config in place via EditFunc. */
 		void UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, TFunction<void(FRealtimeMeshBufferSetConfig&)> EditFunc);
 
 		virtual void CreateOrUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream);
 		virtual void RemoveStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey);
 
 		/**
-		 * @brief Fast attribute-update entry. For an already-existing vertex stream on a
-		 * Dynamic (CPU-lockable) buffer set, queues an in-place GPU update over the given
-		 * element range (FInt32Range::Empty() = whole stream) instead of reallocating —
-		 * avoiding the clone / publish / vertex-factory-reinit cost. The caller must have
-		 * already written the new bytes into this buffer set's CPU stream storage (as
-		 * EditMeshData does); this method only schedules the GPU-side update. Anything not
-		 * eligible (a new stream, an index/topology stream, a Static buffer set) falls back
-		 * to CreateOrUpdateStream. The render thread re-validates and itself falls back to a
-		 * reallocating publish if the structure changed or a snapshot is shared.
+		 * Queues an in-place GPU update of a vertex stream on a CPU-writable buffer set (Dynamic, or bCPUWritable) over
+		 * ElementRange, a half-open range of rows (empty = whole stream), skipping the clone/publish/VF reinit. Ineligible cases (index stream,
+		 * buffer set not CPU-writable) take the CreateOrUpdateStream path, and the render thread falls back to a
+		 * reallocating publish when the stream can't be written in place (new, resized or shared with an older version).
 		 */
 		void FastUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream, const FInt32Range& ElementRange);
 
@@ -118,35 +106,20 @@ namespace RealtimeMesh
 
 		void FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext);
 
-		// Returning false marks this group's changes as eligible for the in-place fast path
-		// (see FRealtimeMeshProxyUpdateBuilder::Commit): Dynamic and compute-writable groups
-		// are mutated in place, so a change need not force the reallocating clone+publish path.
-		// This flag ONLY gates that fast-path eligibility — it does NOT suppress scene-proxy
-		// recreation on the publishing path. Whenever a publish (or a fast-path fallback)
-		// actually runs, recreation is broadcast regardless of this flag, because a newly
-		// published version is never observed by proxies captured at the prior version.
+		UE_DEPRECATED(5.8, "Unused: nothing reads it.")
 		bool ShouldRecreateProxyOnChange(const FRealtimeMeshLockContext& LockContext) const { return Config.DrawType == ERealtimeMeshSectionDrawType::Static && !Config.bComputeWritable; }
 
-		// GPU buffer usage inferred from the section group's draw type. Dynamic sections
-		// add BUF_KeepCPUAccessible to an otherwise-static buffer. That flag makes the
-		// buffer a valid copy target (it grants TRANSFER_DST on Vulkan), which is what the
-		// in-place fast-update path needs: a RLM_WriteOnly lock of a *static* buffer over a
-		// sub-range goes through the engine's staging-buffer + GPU-copy path, preserving the
-		// untouched bytes and keeping the same FRHIBuffer + SRV (no realloc, no VF reinit).
-		//
-		// We deliberately do NOT use BUF_Dynamic here: a RLM_WriteOnly lock of a dynamic
-		// buffer *orphans* it (allocates a fresh, uninitialized allocation every lock), which
-		// reallocates each frame and — fatally for us — does not preserve bytes outside the
-		// locked range, corrupting ranged/partial updates. Static sections stay plain
-		// BUF_Static (not fast-update eligible; they take the realloc path).
+		// CPU-writable buffer sets (Dynamic, or bCPUWritable) use Static | KeepCPUAccessible: that makes the buffer a
+		// copy target, so a ranged WriteOnly lock goes through staging + GPU copy and preserves untouched bytes in the
+		// same FRHIBuffer/SRV. Not BUF_Dynamic: a WriteOnly lock orphans a dynamic buffer and loses the bytes outside
+		// the locked range, corrupting partial updates.
 		EBufferUsageFlags GetGPUBufferUsageFlags() const
 		{
-			EBufferUsageFlags Flags = Config.DrawType == ERealtimeMeshSectionDrawType::Dynamic
+			EBufferUsageFlags Flags = Config.IsCPUWritable()
 				? (EBufferUsageFlags::Static | EBufferUsageFlags::KeepCPUAccessible)
 				: EBufferUsageFlags::Static;
 
-			// Compute-writable groups need a UAV so a compute pass can write the geometry directly.
-			// This is orthogonal to the dynamic/static CPU-update story above.
+			// UAV so a compute pass can write the geometry directly.
 			if (Config.bComputeWritable)
 			{
 				Flags |= EBufferUsageFlags::UnorderedAccess;
@@ -155,14 +128,24 @@ namespace RealtimeMesh
 		}
 	protected:
 		const FRealtimeMeshBufferSetKey& GetKey_AssumesLocked() const { return Key; }
-		// DUP-027: befriend the shared KeyFuncs specialization so it can read GetKey_AssumesLocked().
 		friend struct TRealtimeMeshRefKeyFuncs<FRealtimeMeshBufferSet, FRealtimeMeshBufferSetKey>;
 		friend class FRealtimeMeshLOD;
 		
 		void MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext);
 
+		/** Records that the buffer set has the stream StreamKey, keeping any rows Streams already holds for it. */
+		void RecordStream(const FRealtimeMeshStreamKey& StreamKey, const FRealtimeMeshBufferLayout& Layout);
+
+		/** Sends Payload's rows to the render thread as the stream StreamKey; a payload with no rows removes the stream there. */
+		void UploadStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey, const TSharedRef<const FRealtimeMeshStream>& Payload);
+
+		/** UploadStream that writes only ElementRange (empty = all rows) into the stream's GPU buffer when it can. */
+		void UploadStreamInPlace(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey, const TSharedRef<const FRealtimeMeshStream>& Payload, const FInt32Range& ElementRange);
+
+		/** For buffer sets that keep their rows in Streams: the stream changed there, over ElementRange (empty = all rows). */
+		void CommitStreamEdit(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey, const FInt32Range& ElementRange);
+
 	};
 
-	// DUP-027: converged onto the shared TRealtimeMeshRefKeyFuncs template (Data/RealtimeMeshShared.h).
 	using FRealtimeMeshBufferSetRefKeyFuncs = TRealtimeMeshRefKeyFuncs<FRealtimeMeshBufferSet, FRealtimeMeshBufferSetKey>;
 }

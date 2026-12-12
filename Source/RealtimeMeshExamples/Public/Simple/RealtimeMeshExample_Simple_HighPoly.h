@@ -7,9 +7,8 @@
 #include "RealtimeMeshExample_Simple_HighPoly.generated.h"
 
 /**
- * Builds a high-poly sphere to exercise a large vertex/triangle buffer in a
- * single section. Uses a 32-bit index builder since the count can exceed 65k.
- * Crank SubdivisionLevel to stress-test.
+ * A high-poly sphere in a single section. Uses 32-bit indices since the vertex
+ * count can exceed 65k. Raise SubdivisionLevel to stress-test.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_HighPoly : public ARealtimeMeshExampleActor
@@ -24,5 +23,5 @@ public:
 	int32 SubdivisionLevel = 3;
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };

@@ -4,37 +4,169 @@
 
 namespace RealtimeMesh
 {
+	namespace
+	{
+		// Rows the linkage adds to Stream take its key's default.
+		FRealtimeMeshStreamDefaultRowValue DefaultRowFor(const FRealtimeMeshStream& Stream)
+		{
+			return FRealtimeMeshStreamSchema::FindChecked(Stream.GetStreamKey()).GetDefaultRowValue(Stream.GetLayout());
+		}
+
+		// The layout a stream enabled with ElementType is stored in: the requested one, which must be
+		// valid for the key.
+		FRealtimeMeshBufferLayout RequestedLayout(const FRealtimeMeshStreamKey& Key, const FRealtimeMeshElementType& ElementType, int32 NumElements)
+		{
+			const FRealtimeMeshStreamSchema& Schema = FRealtimeMeshStreamSchema::FindChecked(Key);
+			const FRealtimeMeshBufferLayout Layout(ElementType, NumElements);
+			checkf(Schema.AcceptsLayout(Layout), TEXT("%s can't be stored in this element type (see FRealtimeMeshStreamSchema)."), *Key.ToString());
+			Schema.WarnIfNotDrawable(Layout);
+			return Layout;
+		}
+
+		// The existing stream for Key when its layout is valid for the key, in the type it has. A
+		// triangle index stream with one index per row is laid out as three per row (same bytes).
+		FRealtimeMeshStream* FindValidStream(FRealtimeMeshStreamSet& Streams, const FRealtimeMeshStreamKey& Key)
+		{
+			FRealtimeMeshStream* Stream = Streams.Find(Key);
+			const FRealtimeMeshStreamSchema& Schema = FRealtimeMeshStreamSchema::FindChecked(Key);
+			if (!Stream || !Schema.AcceptsLayout(Stream->GetLayout()))
+			{
+				return nullptr;
+			}
+			if (Schema.Domain == ERealtimeMeshStreamRowDomain::TriangleIndices)
+			{
+				const bool bWholeTriangles = FRealtimeMeshStreamSchema::NormalizeTriangleIndices(*Stream);
+				if (!bWholeTriangles)
+				{
+					return nullptr;
+				}
+			}
+			Schema.WarnIfNotDrawable(Stream->GetLayout());
+			return Stream;
+		}
+
+		// FindValidStream for an optional stream: one the set has in a layout the builder can't use is
+		// left out of the builder, and said so.
+		FRealtimeMeshStream* FindValidOptionalStream(FRealtimeMeshStreamSet& Streams, const FRealtimeMeshStreamKey& Key)
+		{
+			FRealtimeMeshStream* Stream = FindValidStream(Streams, Key);
+			if (!Stream)
+			{
+				if (const FRealtimeMeshStream* Unusable = AsConst(Streams).Find(Key))
+				{
+					UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("FRealtimeMeshDynamicBuilder: the %s stream's layout (%s) isn't valid for it (see FRealtimeMeshStreamSchema), so the builder leaves it out."),
+						*Key.ToString(), *Unusable->GetLayout().ToString());
+				}
+			}
+			return Stream;
+		}
+
+		// Converts an enabled stream to the layout asked for, keeping its rows.
+		void ConvertEnabledStream(FRealtimeMeshStream& Stream, const FRealtimeMeshBufferLayout& Layout)
+		{
+			if (!Stream.ConvertTo(Layout))
+			{
+				UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("FRealtimeMeshDynamicBuilder: the %s stream can't be converted from %s to %s, so it keeps its layout."),
+					*Stream.GetStreamKey().ToString(), *Stream.GetLayout().ToString(), *Layout.ToString());
+			}
+		}
+
+		// The largest value an index or poly group element type holds.
+		uint32 IntegerLimit(const FRealtimeMeshElementType& ElementType)
+		{
+			switch (ElementType.GetDatumType())
+			{
+			case ERealtimeMeshDatumType::UInt16: return MAX_uint16;
+			case ERealtimeMeshDatumType::Int16: return MAX_int16;
+			case ERealtimeMeshDatumType::Int32: return MAX_int32;
+			default: return MAX_uint32;
+			}
+		}
+
+		// The 32 bit type a 16 bit index or poly group type widens to, keeping its signedness.
+		FRealtimeMeshElementType WidenedIntegerType(const FRealtimeMeshElementType& ElementType)
+		{
+			return ElementType.GetDatumType() == ERealtimeMeshDatumType::Int16 ? GetRealtimeMeshDataElementType<int32>() : GetRealtimeMeshDataElementType<uint32>();
+		}
+	}
+
 	FRealtimeMeshDynamicBuilder::FRealtimeMeshDynamicBuilder(FRealtimeMeshStreamSet& InStreams)
 		: Streams(InStreams)
 	{
-		// Required streams — allocate if missing with sensible defaults.
-		FRealtimeMeshStream& PositionStream = Streams.FindOrAdd(FRealtimeMeshStreams::Position, GetRealtimeMeshBufferLayout<FVector3f>());
+		const FRealtimeMeshStreamSchema& PositionSchema = FRealtimeMeshStreamSchema::FindChecked(FRealtimeMeshStreams::Position);
+		FRealtimeMeshStream& PositionStream = Streams.FindOrAdd(FRealtimeMeshStreams::Position, FRealtimeMeshBufferLayout(PositionSchema.CanonicalType, 1));
 		Vertices = MakeUnique<TRealtimeMeshStreamBuilder<FVector3f, void>>(PositionStream);
-		VerticesLinkage.BindStream(PositionStream, FRealtimeMeshStreamDefaultRowValue());
+		VerticesLinkage.BindStream(PositionStream, DefaultRowFor(PositionStream));
 
-		FRealtimeMeshStream& TriangleStream = Streams.FindOrAdd(FRealtimeMeshStreams::Triangles, GetRealtimeMeshBufferLayout<TIndex3<uint16>>());
-		Triangles = MakeUnique<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>>(TriangleStream);
-		TrianglesLinkage.BindStream(TriangleStream, FRealtimeMeshStreamDefaultRowValue());
+		// An existing triangle stream keeps its index width; narrowing it could truncate indices.
+		const bool bHasTriangles = Streams.Contains(FRealtimeMeshStreams::Triangles);
+		FRealtimeMeshStream* ExistingTriangles = FindValidStream(Streams, FRealtimeMeshStreams::Triangles);
+		checkf(ExistingTriangles || !bHasTriangles, TEXT("The Triangles stream isn't a valid triangle index stream (see FRealtimeMeshStreamSchema)."));
+		FRealtimeMeshStream& TriangleStream = ExistingTriangles
+			? *ExistingTriangles
+			: Streams.AddStream(FRealtimeMeshStreams::Triangles, GetRealtimeMeshBufferLayout<TIndex3<uint16>>());
+		BindTriangleBuilder(TriangleStream);
+		TrianglesLinkage.BindStream(TriangleStream, DefaultRowFor(TriangleStream));
+
+		// Existing optional streams with a valid layout for their key are picked up in the type they
+		// have; enabling a stream with the type it already has leaves its data as it is.
+		if (const FRealtimeMeshStream* Existing = FindValidOptionalStream(Streams, FRealtimeMeshStreams::Tangents))
+		{
+			EnableTangents(Existing->GetLayout().GetElementType());
+		}
+		if (FRealtimeMeshStream* Existing = FindValidOptionalStream(Streams, FRealtimeMeshStreams::Color))
+		{
+			Colors = MakeUnique<TRealtimeMeshStreamBuilder<FColor, void>>(*Existing);
+			VerticesLinkage.BindStream(*Existing, DefaultRowFor(*Existing));
+		}
+		if (const FRealtimeMeshStream* Existing = FindValidOptionalStream(Streams, FRealtimeMeshStreams::TexCoords))
+		{
+			EnableTexCoords(Existing->GetLayout().GetElementType(), Existing->GetLayout().GetNumElements());
+		}
+		if (const FRealtimeMeshStream* Existing = FindValidOptionalStream(Streams, FRealtimeMeshStreams::PolyGroups))
+		{
+			EnablePolyGroups(Existing->GetLayout().GetElementType());
+		}
+		// Existing depth-only triangles keep growing with their own rows, as data.
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		if (const FRealtimeMeshStream* Existing = FindValidOptionalStream(Streams, FRealtimeMeshStreams::DepthOnlyTriangles))
+		{
+			EnableDepthOnlyTriangles(Existing->GetLayout().GetElementType());
+		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	}
+
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	FRealtimeMeshStream& FRealtimeMeshDynamicBuilder::FindOrAddDepthOnlyPolyGroups(const FRealtimeMeshBufferLayout& PolyGroupLayout)
+	{
+		// An existing valid stream is kept in the type it has; a missing one is added with every row 0.
+		if (FRealtimeMeshStream* Existing = FindValidStream(Streams, FRealtimeMeshStreams::DepthOnlyPolyGroups))
+		{
+			return *Existing;
+		}
+		return Streams.FindOrAdd(FRealtimeMeshStreams::DepthOnlyPolyGroups, PolyGroupLayout);
+	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	void FRealtimeMeshDynamicBuilder::EnableTangents(const FRealtimeMeshElementType& ElementType)
 	{
 		check(ElementType.IsValid());
-		checkf(FRealtimeMeshTypeConversionUtilities::CanConvert(ElementType, GetRealtimeMeshDataElementType<FVector4f>()),
-			TEXT("ElementType must be convertible to FVector4f"));
+		const FRealtimeMeshBufferLayout Layout = RequestedLayout(FRealtimeMeshStreams::Tangents, ElementType, 2);
 
 		if (HasTangents())
 		{
+			if (Tangents->GetStream().GetLayout() != Layout)
+			{
+				FRealtimeMeshStream& Stream = Tangents->GetStream();
+				ConvertEnabledStream(Stream, Layout);
+				Tangents = MakeUnique<TRealtimeMeshStreamBuilder<TRealtimeMeshTangents<FVector4f>, void>>(Stream);
+			}
 			return;
 		}
 
-		// Two-element row (Normal + Tangent), each of the supplied element type.
-		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::Tangents, FRealtimeMeshBufferLayout(ElementType, 2));
+		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::Tangents, Layout);
 		Tangents = MakeUnique<TRealtimeMeshStreamBuilder<TRealtimeMeshTangents<FVector4f>, void>>(Stream);
-		VerticesLinkage.BindStream(Stream,
-			FRealtimeMeshStreamDefaultRowValue::Create(
-				TRealtimeMeshTangents<FVector4f>(FVector3f::ZAxisVector, FVector3f::XAxisVector),
-				Stream.GetLayout()));
+		VerticesLinkage.BindStream(Stream, DefaultRowFor(Stream));
 	}
 
 	void FRealtimeMeshDynamicBuilder::DisableTangents()
@@ -50,7 +182,7 @@ namespace RealtimeMesh
 		if (HasColors()) return;
 		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::Color, GetRealtimeMeshBufferLayout<FColor>());
 		Colors = MakeUnique<TRealtimeMeshStreamBuilder<FColor, void>>(Stream);
-		VerticesLinkage.BindStream(Stream, FRealtimeMeshStreamDefaultRowValue::Create(FColor::White));
+		VerticesLinkage.BindStream(Stream, DefaultRowFor(Stream));
 	}
 
 	void FRealtimeMeshDynamicBuilder::DisableColors()
@@ -65,29 +197,53 @@ namespace RealtimeMesh
 	{
 		check(ElementType.IsValid());
 		NumChannels = FMath::Clamp(NumChannels, 1, REALTIME_MESH_MAX_TEX_COORDS);
+		const FRealtimeMeshBufferLayout Layout = RequestedLayout(FRealtimeMeshStreams::TexCoords, ElementType, NumChannels);
 
-		// If already enabled with matching layout/channel count, nothing to do.
-		if (HasTexCoords() && NumTexCoordChannels() == NumChannels)
+		if (!HasTexCoords())
 		{
-			const FRealtimeMeshStream& Existing = TexCoordChannels[0]->GetStream();
-			if (Existing.GetLayout().GetElementType() == ElementType
-				&& Existing.GetLayout().GetNumElements() == NumChannels)
+			FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::TexCoords, Layout);
+			VerticesLinkage.BindStream(Stream, DefaultRowFor(Stream));
+			RebuildTexCoordChannels();
+			return;
+		}
+
+		FRealtimeMeshStream& Stream = TexCoordChannels[0]->GetStream();
+		const int32 OldNumChannels = Stream.GetLayout().GetNumElements();
+		if (Stream.GetLayout() == Layout)
+		{
+			return;
+		}
+		if (OldNumChannels == NumChannels)
+		{
+			ConvertEnabledStream(Stream, Layout);
+			RebuildTexCoordChannels();
+			return;
+		}
+
+		// Another channel count: copy the channels both layouts have into a stream of the new layout, which
+		// takes the old one's place (same key, same linkage).
+		if (NumChannels < OldNumChannels && Stream.Num() > 0)
+		{
+			UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("FRealtimeMeshDynamicBuilder::EnableTexCoords: going from %d UV channels to %d drops channels %d to %d of %d rows."),
+				OldNumChannels, NumChannels, NumChannels, OldNumChannels - 1, Stream.Num());
+		}
+		FRealtimeMeshStream Resized(FRealtimeMeshStreams::TexCoords, Layout);
+		Resized.SetNumUninitialized(Stream.Num());
+		const FRealtimeMeshStreamDefaultRowValue NewDefault = DefaultRowFor(Resized);
+		Resized.FillRange(0, Resized.Num(), NewDefault);
+		for (int32 Channel = 0; Channel < FMath::Min(OldNumChannels, NumChannels); ++Channel)
+		{
+			const TRealtimeMeshStridedStreamBuilder<const FVector2f, void> From(AsConst(Stream), Channel);
+			TRealtimeMeshStridedStreamBuilder<FVector2f, void> To(Resized, Channel);
+			for (int32 Row = 0; Row < Stream.Num(); ++Row)
 			{
-				return;
+				To.Set(Row, From.GetValue(Row));
 			}
 		}
-
-		// Otherwise, rebuild. First unbind any previous TexCoords stream from the
-		// linkage so we don't leave a dangling pointer when we remove/replace it.
-		if (HasTexCoords())
-		{
-			VerticesLinkage.RemoveStream(TexCoordChannels[0]->GetStream());
-			TexCoordChannels.Reset();
-			Streams.Remove(FRealtimeMeshStreams::TexCoords);
-		}
-
-		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::TexCoords, FRealtimeMeshBufferLayout(ElementType, NumChannels));
-		VerticesLinkage.BindStream(Stream, FRealtimeMeshStreamDefaultRowValue());
+		VerticesLinkage.RemoveStream(Stream);
+		TexCoordChannels.Reset();
+		FRealtimeMeshStream& Replaced = Streams.AddStream(MoveTemp(Resized));
+		VerticesLinkage.BindStream(Replaced, NewDefault);
 		RebuildTexCoordChannels();
 	}
 
@@ -122,31 +278,56 @@ namespace RealtimeMesh
 	{
 		check(IndexType.IsValid());
 		check(TrianglesLinkage.GetNumRows() == 0); // Switching format with data present is unsafe; reset triangles first.
-		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::Triangles, FRealtimeMeshBufferLayout(IndexType, 3));
-		if (!Stream.IsOfType(FRealtimeMeshBufferLayout(IndexType, 3)))
-		{
-			Stream.ConvertTo(FRealtimeMeshBufferLayout(IndexType, 3));
-		}
-		Triangles = MakeUnique<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>>(Stream);
+		const FRealtimeMeshBufferLayout Layout = RequestedLayout(FRealtimeMeshStreams::Triangles, IndexType, 3);
+		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::Triangles, Layout);
+		BindTriangleBuilder(Stream);
 	}
 
+	void FRealtimeMeshDynamicBuilder::BindTriangleBuilder(FRealtimeMeshStream& Stream)
+	{
+		Triangles = MakeUnique<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>>(Stream);
+		TriangleIndexLimit = IntegerLimit(Stream.GetLayout().GetElementType());
+	}
+
+	void FRealtimeMeshDynamicBuilder::BindPolyGroupBuilder(FRealtimeMeshStream& Stream)
+	{
+		TrianglePolyGroups = MakeUnique<TRealtimeMeshStreamBuilder<uint32, void>>(Stream);
+		PolyGroupLimit = IntegerLimit(Stream.GetLayout().GetElementType());
+	}
+
+	void FRealtimeMeshDynamicBuilder::WidenTriangles()
+	{
+		FRealtimeMeshStream& Stream = Triangles->GetStream();
+		const FRealtimeMeshElementType Wider = WidenedIntegerType(Stream.GetLayout().GetElementType());
+		verify(Stream.ConvertTo(FRealtimeMeshBufferLayout(Wider, Stream.GetLayout().GetNumElements())));
+		BindTriangleBuilder(Stream);
+	}
+
+	void FRealtimeMeshDynamicBuilder::WidenPolyGroups()
+	{
+		FRealtimeMeshStream& Stream = TrianglePolyGroups->GetStream();
+		const FRealtimeMeshElementType Wider = WidenedIntegerType(Stream.GetLayout().GetElementType());
+		verify(Stream.ConvertTo(FRealtimeMeshBufferLayout(Wider, Stream.GetLayout().GetNumElements())));
+		BindPolyGroupBuilder(Stream);
+	}
+
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	void FRealtimeMeshDynamicBuilder::EnableDepthOnlyTriangles(const FRealtimeMeshElementType& IndexType)
 	{
 		check(IndexType.IsValid());
-		if (HasDepthOnlyTriangles()) return;
+		if (DepthOnlyTriangles.IsValid()) return;
+		const FRealtimeMeshBufferLayout Layout = RequestedLayout(FRealtimeMeshStreams::DepthOnlyTriangles, IndexType, 3);
 
-		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::DepthOnlyTriangles, FRealtimeMeshBufferLayout(IndexType, 3));
+		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::DepthOnlyTriangles, Layout);
 		DepthOnlyTriangles = MakeUnique<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>>(Stream);
-		DepthOnlyTrianglesLinkage.BindStream(Stream, FRealtimeMeshStreamDefaultRowValue());
+		DepthOnlyTrianglesLinkage.BindStream(Stream, DefaultRowFor(Stream));
 
-		// If poly groups are already enabled, the depth-only counterpart should
-		// follow them — match the existing template builder's behavior.
+		// Mirror existing poly groups onto depth-only triangles, as the templated builder does.
 		if (HasPolyGroups())
 		{
-			const FRealtimeMeshBufferLayout PolyLayout = TrianglePolyGroups->GetBufferLayout();
-			FRealtimeMeshStream& PolyStream = Streams.FindOrAdd(FRealtimeMeshStreams::DepthOnlyPolyGroups, PolyLayout);
+			FRealtimeMeshStream& PolyStream = FindOrAddDepthOnlyPolyGroups(TrianglePolyGroups->GetBufferLayout());
 			DepthOnlyTrianglePolyGroups = MakeUnique<TRealtimeMeshStreamBuilder<uint32, void>>(PolyStream);
-			DepthOnlyTrianglesLinkage.BindStream(PolyStream, FRealtimeMeshStreamDefaultRowValue());
+			DepthOnlyTrianglesLinkage.BindStream(PolyStream, DefaultRowFor(PolyStream));
 		}
 	}
 
@@ -158,26 +339,38 @@ namespace RealtimeMesh
 			DepthOnlyTrianglePolyGroups.Reset();
 			Streams.Remove(FRealtimeMeshStreams::DepthOnlyPolyGroups);
 		}
-		if (!HasDepthOnlyTriangles()) return;
+		if (!DepthOnlyTriangles.IsValid()) return;
 		DepthOnlyTrianglesLinkage.RemoveStream(DepthOnlyTriangles->GetStream());
 		DepthOnlyTriangles.Reset();
 		Streams.Remove(FRealtimeMeshStreams::DepthOnlyTriangles);
 	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	void FRealtimeMeshDynamicBuilder::EnablePolyGroups(const FRealtimeMeshElementType& IndexType)
 	{
 		check(IndexType.IsValid());
-		if (HasPolyGroups()) return;
-
-		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::PolyGroups, FRealtimeMeshBufferLayout(IndexType, 1));
-		TrianglePolyGroups = MakeUnique<TRealtimeMeshStreamBuilder<uint32, void>>(Stream);
-		TrianglesLinkage.BindStream(Stream, FRealtimeMeshStreamDefaultRowValue());
-
-		if (HasDepthOnlyTriangles())
+		const FRealtimeMeshBufferLayout Layout = RequestedLayout(FRealtimeMeshStreams::PolyGroups, IndexType, 1);
+		if (HasPolyGroups())
 		{
-			FRealtimeMeshStream& DepthPolyStream = Streams.FindOrAdd(FRealtimeMeshStreams::DepthOnlyPolyGroups, FRealtimeMeshBufferLayout(IndexType, 1));
+			if (TrianglePolyGroups->GetStream().GetLayout() != Layout)
+			{
+				FRealtimeMeshStream& Stream = TrianglePolyGroups->GetStream();
+				ConvertEnabledStream(Stream, Layout);
+				BindPolyGroupBuilder(Stream);
+			}
+			return;
+		}
+
+		FRealtimeMeshStream& Stream = Streams.FindOrAdd(FRealtimeMeshStreams::PolyGroups, Layout);
+		BindPolyGroupBuilder(Stream);
+		TrianglesLinkage.BindStream(Stream, DefaultRowFor(Stream));
+
+		// Poly groups also number depth-only triangles the stream set has.
+		if (DepthOnlyTriangles.IsValid())
+		{
+			FRealtimeMeshStream& DepthPolyStream = FindOrAddDepthOnlyPolyGroups(Layout);
 			DepthOnlyTrianglePolyGroups = MakeUnique<TRealtimeMeshStreamBuilder<uint32, void>>(DepthPolyStream);
-			DepthOnlyTrianglesLinkage.BindStream(DepthPolyStream, FRealtimeMeshStreamDefaultRowValue());
+			DepthOnlyTrianglesLinkage.BindStream(DepthPolyStream, DefaultRowFor(DepthPolyStream));
 		}
 	}
 
@@ -193,13 +386,14 @@ namespace RealtimeMesh
 		{
 			DepthOnlyTrianglesLinkage.RemoveStream(DepthOnlyTrianglePolyGroups->GetStream());
 			DepthOnlyTrianglePolyGroups.Reset();
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			Streams.Remove(FRealtimeMeshStreams::DepthOnlyPolyGroups);
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		}
 	}
 
 	void FRealtimeMeshDynamicBuilder::EmptyVertices()
 	{
-		// Empty via linkage — drops all rows on every vertex-side stream uniformly.
 		VerticesLinkage.SetNumRows(0);
 	}
 
@@ -217,7 +411,7 @@ namespace RealtimeMesh
 	{
 		EmptyVertices();
 		EmptyTriangles();
-		EmptyDepthOnlyTriangles();
+		DepthOnlyTrianglesLinkage.SetNumRows(0);
 	}
 
 	void FRealtimeMeshDynamicBuilder::SetPosition(int32 Row, const FVector3f& Value)
@@ -259,6 +453,10 @@ namespace RealtimeMesh
 	void FRealtimeMeshDynamicBuilder::SetTriangle(int32 Row, uint32 A, uint32 B, uint32 C)
 	{
 		check(Triangles);
+		if (FMath::Max3(A, B, C) > TriangleIndexLimit && TriangleIndexLimit < MAX_int32)
+		{
+			WidenTriangles();
+		}
 		Triangles->Edit(Row).Set(TIndex3<uint32>(A, B, C));
 	}
 
@@ -268,6 +466,12 @@ namespace RealtimeMesh
 		if (HasPolyGroups())
 		{
 			SetPolyGroup(Row, PolyGroup);
+		}
+		else if (PolyGroup != 0 && !bLoggedDroppedPolyGroup)
+		{
+			UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("FRealtimeMeshDynamicBuilder: a triangle was given poly group %u, but poly groups aren't enabled (EnablePolyGroups), so it was dropped. Later ones on this builder aren't logged."),
+				PolyGroup);
+			bLoggedDroppedPolyGroup = true;
 		}
 	}
 
@@ -280,6 +484,10 @@ namespace RealtimeMesh
 	void FRealtimeMeshDynamicBuilder::SetPolyGroup(int32 Row, uint32 PolyGroupIndex)
 	{
 		check(TrianglePolyGroups);
+		if (PolyGroupIndex > PolyGroupLimit && PolyGroupLimit < MAX_int32)
+		{
+			WidenPolyGroups();
+		}
 		TrianglePolyGroups->Edit(Row).Set(PolyGroupIndex);
 	}
 
@@ -291,29 +499,30 @@ namespace RealtimeMesh
 
 	int32 FRealtimeMeshDynamicBuilder::AddVertex(const FVector3f& Position)
 	{
-		const int32 Row = VerticesLinkage.AddRowsZeroed(1);
+		const int32 Row = VerticesLinkage.AddRowsDefaulted(1);
 		SetPosition(Row, Position);
 		return Row;
 	}
 
 	int32 FRealtimeMeshDynamicBuilder::AddTriangle(uint32 A, uint32 B, uint32 C)
 	{
-		const int32 Row = TrianglesLinkage.AddRowsZeroed(1);
+		const int32 Row = TrianglesLinkage.AddRowsDefaulted(1);
 		SetTriangle(Row, A, B, C);
 		return Row;
 	}
 
 	int32 FRealtimeMeshDynamicBuilder::AddTriangle(uint32 A, uint32 B, uint32 C, uint32 PolyGroup)
 	{
-		const int32 Row = TrianglesLinkage.AddRowsZeroed(1);
+		const int32 Row = TrianglesLinkage.AddRowsDefaulted(1);
 		SetTriangle(Row, A, B, C, PolyGroup);
 		return Row;
 	}
 
 	int32 FRealtimeMeshDynamicBuilder::AddDepthOnlyTriangle(uint32 A, uint32 B, uint32 C)
 	{
-		const int32 Row = DepthOnlyTrianglesLinkage.AddRowsZeroed(1);
-		SetDepthOnlyTriangle(Row, A, B, C);
+		check(DepthOnlyTriangles);
+		const int32 Row = DepthOnlyTrianglesLinkage.AddRowsDefaulted(1);
+		DepthOnlyTriangles->Edit(Row).Set(TIndex3<uint32>(A, B, C));
 		return Row;
 	}
 

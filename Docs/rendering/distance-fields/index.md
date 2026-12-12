@@ -12,44 +12,84 @@ RMC generates distance fields with the standalone `RealtimeMeshSDF` module and a
 ## What you need first
 
 - **Generate Mesh Distance Fields** has to be enabled in Project Settings, under Engine, Rendering. Without it the engine allocates no distance field atlas and anything you apply is quietly ignored.
-- The GPU generation path needs a real rendering context. It does not run under `-NullRHI`. There is a CPU path for headless and background use.
+- Nothing else. Generation runs on the GPU when there is one, and on the CPU when there isn't (under `-NullRHI`, or on a dedicated server).
 
 ## The easy way: URealtimeMeshSDFLibrary
 
-`URealtimeMeshSDFLibrary` (in `RealtimeMeshExt`, header `RealtimeMeshSDFLibrary.h`) is the one-call option. It reads a buffer set's geometry, generates the field on the GPU, packs it into the engine's format, and applies it through the standard `SetDistanceField` path, so Lumen, distance field shadows, and DFAO all pick it up.
+`URealtimeMeshSDFLibrary` (in `RealtimeMeshExt`, header `RealtimeMeshSDFLibrary.h`) is the one-call option. It reads the mesh's geometry, generates the field, packs it into the engine's format, and applies it through the standard `SetDistanceField` path, so Lumen, distance field shadows, and DFAO all pick it up.
 
-Generation is explicit and on demand. Nothing happens until you ask.
+Generation is explicit and on demand. Nothing happens until you ask, and nothing updates by itself when you change the mesh later.
 
-It works on a **buffer set**, identified by an `FRealtimeMeshBufferSetKey`. Every entry point exists as a C++ `Async` function returning a `TFuture`, and as a Blueprint callable function that reports completion through a callback.
+It works on any managed mesh: Simple, Procedural, or Dynamic. You pass the mesh and an `FRealtimeMeshBufferSetKey`. Every entry point exists as a C++ `Async` function returning a `TFuture`, and as a Blueprint callable function that reports completion through a callback. Call them from the game thread; they complete on the game thread.
 
 ```cpp
 #include "RealtimeMeshSDFLibrary.h"
 
-// Mesh is a URealtimeMeshSimple*, Key identifies the buffer set to convert.
+// Mesh is a URealtimeMeshSimple* (or any URealtimeMeshManaged*), Key names one of its buffer sets.
 URealtimeMeshSDFLibrary::GenerateAndApplyDistanceFieldAsync(Mesh, Key, /*ResolutionScale*/ 1.0f)
     .Next([](ERealtimeMeshProxyUpdateStatus Status)
     {
-        UE_LOG(LogTemp, Log, TEXT("Distance field applied (status %d)."), static_cast<int32>(Status));
+        UE_LOG(LogTemp, Log, TEXT("Distance field done (status %d)."), static_cast<int32>(Status));
     });
 ```
 
-`ResolutionScale` is the engine's `DistanceFieldResolutionScale`, where 1 is default detail and higher means finer. The field is sized the same way the engine sizes its own, and gets the exterior band added automatically, so it matches a baked static mesh distance field at the same scale.
+`ResolutionScale` is the engine's `DistanceFieldResolutionScale`, where 1 is default detail and higher means finer. It has to be above 0: a scale of 0 or less logs a warning and generates nothing. The field is sized the same way the engine sizes its own, and gets the exterior band added automatically, so it matches a baked static mesh distance field at the same scale.
 
-### Skipping the readback
+### Which geometry is used
 
-If the mesh has already rendered at least once, the `...FromResident` variants skip reading the geometry back from the GPU and re-uploading it. The field is built straight from the vertex and index buffers already sitting in GPU memory:
+A mesh has one distance field, so it has to cover all of the mesh that is drawn. The key you pass picks a LOD (usually LOD 0), and the field is built from **the visible sections of every buffer set in that LOD**, not just the buffer set the key names. The key still has to name a buffer set that exists; if it doesn't, the call fails.
+
+In detail:
+
+- Only triangles inside a section's range count. A buffer set with no sections (one kept only for collision, for example) adds nothing.
+- A hidden section (`bIsVisible` off) adds nothing. Show it and ask again to include it.
+- A section that casts no shadow, or that only draws in the depth and shadow passes, still counts. That matches the engine, which builds a static mesh's distance field from every section whatever its shadow setting. To keep a mesh out of distance field shadows and ambient occlusion, turn off **Affect Distance Field Lighting** on the component instead.
+- Vertices that no counted triangle uses are left out, so they don't stretch the field.
+- If nothing is visible, the call fails.
+
+Positions can be stored in any format the mesh can convert to float3 (float or double), and triangles as 16 or 32-bit indices, three per row or one. Anything else fails the call with a warning.
+
+### GPU or CPU
+
+The library uses the GPU whenever a rendering GPU is available, and the CPU otherwise, so the same code works in the editor, in a packaged game, in headless automation, and on a dedicated server. The CPU is slower on big meshes but needs nothing from the renderer.
+
+To choose yourself, set the console variable `r.RealtimeMesh.SDF.Device`:
+
+- `0` (the default): GPU when there is one, CPU otherwise.
+- `1`: always the CPU, for example to keep the GPU free.
+- `2`: always the GPU. Calls fail (with an error in the log) when there is no GPU.
+
+The two give the same field, give or take rounding.
+
+### Skipping the upload
+
+The `...FromResident` variants build the field from the vertex and index buffers the mesh already has on the GPU for drawing, instead of uploading the geometry again:
 
 ```cpp
 URealtimeMeshSDFLibrary::GenerateAndApplyDistanceFieldFromResidentAsync(Mesh, Key, 1.0f);
 ```
 
-This needs the mesh's render proxy to exist, meaning it must have been rendered, and it needs manual vertex fetch support. It uses the mesh's local bounds plus `BoundsPadding`.
+They use exactly the same geometry as `GenerateAndApplyDistanceFieldAsync`, so the two give the same field. The GPU buffers can only be read whole, so they are used when the work runs on the GPU and what is drawn is one buffer set's whole buffers: one buffer set with geometry in the LOD, every triangle in a visible section, every vertex used. Otherwise these functions do exactly what `GenerateAndApplyDistanceFieldAsync` does.
+
+When they do read the GPU buffers, the mesh has to be drawn already, because those buffers belong to its render proxy. If it has no render proxy yet, the call logs a warning, completes with `NoProxy` and stores nothing. For a mesh that isn't on screen yet, use `GenerateAndApplyDistanceFieldAsync`, which keeps the result until the mesh draws.
 
 Both variants also have Blueprint callable and non-`Async` forms (`GenerateAndApplyDistanceField` and `GenerateAndApplyDistanceFieldFromResident`) that report completion through a `FRealtimeMeshManagedCompletionCallback`.
 
+### When you ask again before the last one finished
+
+Only the newest request for a mesh is applied. If you ask for a distance field while an older distance field request for the same mesh is still running, the older one is thrown away when it finishes: it applies nothing and completes with `Superseded`. That way a slow, older result never overwrites a newer one.
+
+A result is applied even if you changed the mesh while it was being generated. So after you edit the mesh, ask again; the new request replaces the old one.
+
+### What the status means
+
+- `Updated`: the distance field was applied.
+- `Superseded`: a newer request replaced this one, and nothing was applied.
+- `NoProxy`: nothing was applied (the input was invalid, generation failed, or the mesh was destroyed first; the log says which), or the mesh has no render proxy yet. In that last case the field is still stored on the mesh and used once the mesh is drawn.
+
 ## Applying data you already have
 
-If you already have a distance field volume, from your own pipeline or from the low-level generator below, apply it directly. On `URealtimeMeshSimple`:
+If you already have a distance field volume, from your own pipeline or from the low-level generator below, apply it directly. This works on any managed mesh (Simple, Procedural, Dynamic):
 
 ```cpp
 FRealtimeMeshDistanceField DistanceField(VolumeData);   // from an FDistanceFieldVolumeData
@@ -63,7 +103,7 @@ Mesh->SetDistanceField(MoveTemp(DistanceField));
 
 ## The low-level generator: RealtimeMesh::SDF
 
-The `RealtimeMeshSDF` module generates the raw volume, with no dependency on Realtime Mesh at all. Its public headers (`RealtimeMeshSDFGenerator.h`, `RealtimeMeshSDFGenerate.h`, and others) alias a shared core into the `RealtimeMesh::SDF` namespace. Always write the `RealtimeMesh::SDF::` spelling. The examples do `using namespace RealtimeMesh;` and then write `SDF::`.
+The `RealtimeMeshSDF` module generates the raw volume, with no dependency on Realtime Mesh. Its API is in the `RealtimeMesh::SDF` namespace (headers `RealtimeMeshSDFGenerator.h`, `RealtimeMeshSDFGenerate.h`, and others).
 
 You feed it a `FSdfMeshInputCPU` (positions plus a flat `uint32` index list) and a `FSdfBuildParams`, and get back a `FSdfVolume`:
 
@@ -112,15 +152,10 @@ Once you have a volume, pack it into engine data with `SDF::PackToDistanceFieldV
 ### GPU or CPU?
 
 - **GPU** (`GenerateDistanceField`) is much faster and the right choice for anything interactive, but it needs a real rendering context and cannot run under `-NullRHI`.
-- **CPU** (`GenerateDistanceFieldCPU`) is self-contained and needs no rendering context, which makes it ideal for background threads and asset loading. It builds an LBVH and uses a band-limited Fast Winding Number for the sign, so it is far quicker than a naive per-voxel generator, but still heavier than the GPU path on large volumes.
-
-## Removed API
-
-The old `URealtimeMeshDistanceFieldGeneration` API (`RealtimeMeshDistanceFieldGenerator.h`) has been removed.
-
-Use `URealtimeMeshSDFLibrary::GenerateAndApplyDistanceField[Async]` instead, or `RealtimeMesh::SDF::GenerateDistanceFieldCPU` plus `PackToDistanceFieldVolumeData` if you need the raw path. Output is equivalent to the old generator but not bit-for-bit identical.
+- **CPU** (`GenerateDistanceFieldCPU`) needs no rendering context, which makes it the choice for background threads and asset loading. It is slower than the GPU path on large volumes.
+- `Generate` with a request lets you pick per call. `URealtimeMeshSDFLibrary` uses it and picks for you.
 
 ## Examples
 
-- **`ARealtimeMeshExample_Simple_DistanceField`** (`Source/RealtimeMeshExamples/Private/Simple/`) builds a box, generates a GPU distance field with the low-level `SDF::GenerateDistanceField`, draws a colour-coded slice (red inside, green outside), and can apply the field, the cards, or the full Lumen setup through `URealtimeMeshSDFLibrary`.
-- **`ARealtimeMeshExample_Simple_DistanceFieldProfile`** sweeps through grid resolutions and profiles CPU versus GPU generation time.
+- **`ARealtimeMeshExample_Simple_DistanceField`** (`Source/RealtimeMeshProExamples/Private/Simple/`) builds a box, generates a GPU distance field with the low-level `SDF::GenerateDistanceField`, draws a colour-coded slice (red inside, green outside), and can apply the field, the cards, or the full Lumen setup through `URealtimeMeshSDFLibrary`.
+- **`ARealtimeMeshExample_Simple_DistanceFieldProfile`** times CPU versus GPU generation on a high-poly sphere at the grid resolution you set (`GridResolution`, 64 by default).

@@ -10,6 +10,9 @@
 #include "Runtime/Launch/Resources/Version.h"
 #include "RenderingThread.h"
 
+// Standard library last: on MSVC, <atomic> before the engine's platform headers breaks FWindowsPlatformAtomics.
+#include <atomic>
+
 namespace RealtimeMesh
 {
 	enum class ERealtimeMeshThreadType : uint8
@@ -22,10 +25,7 @@ namespace RealtimeMesh
 	};
 	ENUM_CLASS_FLAGS(ERealtimeMeshThreadType);
 
-	/**
-	 * Returns true if the current thread matches any of the allowed thread types.
-	 * Safe to call from any thread.
-	 */
+	/** True if the current thread matches any of AllowedThreads. Safe to call from any thread. */
 	inline bool RealtimeMeshIsInAllowedThread(ERealtimeMeshThreadType AllowedThreads)
 	{
 		return
@@ -200,8 +200,7 @@ namespace RealtimeMesh
 		return DoOnAllowedThread(ERealtimeMeshThreadType::RenderThread, MoveTemp(Callable));
 	}
 
-	// Deprecated misspelled alias. Retained so external callers of the old name
-	// keep compiling; forwards to DoOnRenderThread.
+	// Misspelled alias kept so external callers of the old name still compile.
 	template<typename CallableType>
 	UE_DEPRECATED(5.7, "DoOnRenderTread was misspelled; use DoOnRenderThread instead.")
 	static auto DoOnRenderTread(CallableType Callable)
@@ -323,13 +322,20 @@ namespace RealtimeMesh
 	
 	template<typename... Types>
 	auto WaitForAll(TFuture<Types>&&... Futures)
-	{		
-		TSharedRef<FFutureAggregationState<Types...>> FutureState = MakeShared<FFutureAggregationState<Types...>>();
-		
-		TTuple<TFuture<Types>...> InputFutures(MoveTemp(Futures)...);
-		FFutureAggregationHelper<sizeof...(Types), 0>::Bind(FutureState, InputFutures);
+	{
+		if constexpr (sizeof...(Types) == 0)
+		{
+			return MakeFulfilledPromise<TTuple<>>().GetFuture();
+		}
+		else
+		{
+			TSharedRef<FFutureAggregationState<Types...>> FutureState = MakeShared<FFutureAggregationState<Types...>>();
 
-		return FutureState->GetFuture();
+			TTuple<TFuture<Types>...> InputFutures(MoveTemp(Futures)...);
+			FFutureAggregationHelper<sizeof...(Types), 0>::Bind(FutureState, InputFutures);
+
+			return FutureState->GetFuture();
+		}
 	}
 
 	
@@ -362,8 +368,7 @@ namespace RealtimeMesh
 		{
 			Futures[Index].Then([State, Index](TFuture<Type>&& Result) mutable
 			{
-				// Single-consumer: this continuation fires exactly once per future,
-				// so move the result out rather than copying it.
+				// Fires exactly once per future, so move the result out.
 				State->Values[Index] = Result.Consume();
 				if (State->RemainingFutures.Decrement() == 0)
 				{
@@ -380,31 +385,38 @@ namespace RealtimeMesh
 	{
 	public:
 		FRealtimeMeshCancellationToken()
-			: Cancelled(MakeShared<TAtomic<bool>>(false))
+			: Cancelled(MakeShared<std::atomic<bool>>(false))
 		{ }
 
 		/** Returns true once Cancel() has been called. */
 		bool IsCancelled() const
 		{
-			return Cancelled->Load();
+			return Cancelled->load();
+		}
+
+		/** Flags the asynchronous operation as cancelled. */
+		void Cancel()
+		{
+			Cancelled->store(true);
 		}
 
 		/**
-		 * Flags the asynchronous operation as cancelled.
+		 * The flag Cancel() sets, shared by every copy of the token, for code that polls a plain flag (such as the
+		 * Nanite builder's settings). Valid while any copy of the token lives.
 		 */
-		void Cancel()
+		const std::atomic<bool>& GetFlag() const
 		{
-			return Cancelled->Store(true);
+			return *Cancelled;
 		}
 
 	private:
-		TSharedRef<TAtomic<bool>> Cancelled;
+		TSharedRef<std::atomic<bool>> Cancelled;
 	};
 
 
 
 	template<typename ParamType>
-	class FRealtimeMeshFutureLatentAction : public FPendingLatentAction
+	class UE_DEPRECATED(5.8, "Unused by the plugin; write a FPendingLatentAction for your own latent node.") FRealtimeMeshFutureLatentAction : public FPendingLatentAction
 	{
 	private:	
 		FName ExecutionFunction;
@@ -431,7 +443,6 @@ namespace RealtimeMesh
 			}
 		}
 	#if WITH_EDITOR
-		// Returns a human readable description of the latent operation's current state
 		virtual FString GetDescription() const override
 		{
 			return NSLOCTEXT("RealtimeMeshFutureLatentAction", "RealtimeMeshFutureLatentAction", "Waiting on future...").ToString();
@@ -440,8 +451,10 @@ namespace RealtimeMesh
 	};
 
 	template<typename ParamType>
+	UE_DEPRECATED(5.8, "Unused by the plugin; write a FPendingLatentAction for your own latent node.")
 	void SetupSimpleLatentAction(UObject* WorldContextObject, FLatentActionInfo LatentInfo, TFunctionRef<TFuture<ParamType>()> Initializer, TFunction<void(TFuture<ParamType>&&)>&& Callback)
-	{	
+	{
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		if (UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull))
 		{
 			FLatentActionManager& LatentManager = World->GetLatentActionManager();
@@ -453,6 +466,7 @@ namespace RealtimeMesh
 				LatentManager.AddNewAction(LatentInfo.CallbackTarget, LatentInfo.UUID, NewAction);
 			}
 		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	}
 
 

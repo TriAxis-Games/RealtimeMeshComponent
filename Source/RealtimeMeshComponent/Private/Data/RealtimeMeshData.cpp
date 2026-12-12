@@ -1,6 +1,7 @@
 ﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "Data/RealtimeMeshData.h"
+#include "RealtimeMeshLockChecks.h"
 
 #include "RealtimeMesh.h"
 #include "RealtimeMeshSceneViewExtension.h"
@@ -15,16 +16,15 @@
 #include "RenderProxy/RealtimeMeshLODProxy.h"
 #include "RenderProxy/RealtimeMeshBufferSetProxy.h"
 #include "Logging/MessageLog.h"
+#include "RealtimeMeshUpdateDiagnostics.h"
+#include "RenderProxy/RealtimeMeshVersionAdoption.h"
 
 #define LOCTEXT_NAMESPACE "RealtimeMesh"
 
 namespace RealtimeMesh
 {
-	// DUP-009: shared body for the material-slot forwarders below. Each forwarder took a
-	// GC scope guard, pinned the owning UObject, checked IsValid, and forwarded the call,
-	// returning a per-forwarder default when the mesh was invalid. The guard's lifetime
-	// (spanning GetOwningMesh + IsValid + the forwarded call) and each forwarder's early-out
-	// default are preserved exactly. File-local so no member is added to the frozen header.
+	// Runs Func on the owning UObject under a GC guard spanning the lookup, IsValid and the call;
+	// returns DefaultValue if the mesh is invalid.
 	namespace
 	{
 		template <typename ResultType, typename FunctionType>
@@ -61,30 +61,34 @@ namespace RealtimeMesh
 
 	int32 FRealtimeMesh::GetNumLODs(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return LODs.Num();
 	}
 
 	FRealtimeMeshLODPtr FRealtimeMesh::GetLOD(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshLODKey LODKey) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return LODs.IsValidIndex(LODKey) ? LODs[LODKey] : FRealtimeMeshLODPtr();
 	}
 
-	FRealtimeMeshSectionGroupPtr FRealtimeMesh::GetSectionGroup(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshBufferSetKey SectionGroupKey) const
+	FRealtimeMeshBufferSetPtr FRealtimeMesh::GetBufferSet(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshBufferSetKey BufferSetKey) const
 	{
-		if (const FRealtimeMeshLODPtr LOD = GetLOD(LockContext, SectionGroupKey.LOD()))
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		if (const FRealtimeMeshLODPtr LOD = GetLOD(LockContext, BufferSetKey.LOD()))
 		{
-			return LOD->GetSectionGroup(LockContext, SectionGroupKey);
+			return LOD->GetBufferSet(LockContext, BufferSetKey);
 		}
 		return nullptr;
 	}
 
 	FRealtimeMeshSectionPtr FRealtimeMesh::GetSection(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshSectionKey SectionKey) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		if (const FRealtimeMeshLODPtr LOD = GetLOD(LockContext, SectionKey.LOD()))
 		{
-			if (const FRealtimeMeshSectionGroupPtr SectionGroup = LOD->GetSectionGroup(LockContext, SectionKey.SectionGroup()))
+			if (const FRealtimeMeshBufferSetPtr BufferSet = LOD->GetBufferSet(LockContext, SectionKey.BufferSet()))
 			{
-				return SectionGroup->GetSection(LockContext, SectionKey);
+				return BufferSet->GetSection(LockContext, SectionKey);
 			}
 		}
 		return nullptr;
@@ -92,16 +96,14 @@ namespace RealtimeMesh
 
 	TOptional<FBoxSphereBounds3f> FRealtimeMesh::GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Bounds.Get();
 	}
 
-	TFuture<ERealtimeMeshCollisionUpdateResult> FRealtimeMesh::UpdateCollision(FRealtimeMeshCollisionInfo&& InCollisionData, int32 NewCollisionKey)
+	void FRealtimeMesh::CookCollision(FRealtimeMeshCollisionInfo& InCollisionData)
 	{
-		// Complex (trimesh) geometry is always applied to the body setup, so it always needs
-		// its cook. Simple geometry (convex hulls) is only applied when NOT using
-		// complex-as-simple collision — ApplyCollisionUpdate skips CopySimpleGeometryToBodySetup
-		// under CTF_UseComplexAsSimple, dropping the simple geometry entirely. So when
-		// bUseComplexAsSimpleCollision is set, cooking the convex hulls is pure waste; skip it.
+		// Complex-as-simple drops the simple geometry in ApplyCollisionUpdate, so don't cook
+		// convex hulls in that mode.
 		TArray<int32> MeshesNeedingCook = InCollisionData.ComplexGeometry.GetMeshIDsNeedingCook();
 		TArray<int32> ConvexObjectsNeedingCook;
 		if (!InCollisionData.Configuration.bUseComplexAsSimpleCollision)
@@ -110,7 +112,6 @@ namespace RealtimeMesh
 		}
 		const bool bNeedsCookAnything = MeshesNeedingCook.Num() > 0 || ConvexObjectsNeedingCook.Num() > 0;
 
-		// Cook all meshes/convex's that need to be cooked.
 		if (bNeedsCookAnything)
 		{
 			ParallelForTemplate(MeshesNeedingCook.Num() + ConvexObjectsNeedingCook.Num(), [&InCollisionData, &MeshesNeedingCook, &ConvexObjectsNeedingCook](int32 Index)
@@ -125,10 +126,16 @@ namespace RealtimeMesh
 				}
 			});
 		}
+	}
+
+	TFuture<ERealtimeMeshCollisionUpdateResult> FRealtimeMesh::UpdateCollision(FRealtimeMeshCollisionInfo&& InCollisionData, int32 NewCollisionKey)
+	{
+		CookCollision(InCollisionData);
 
 		return DoOnGameThread([ThisWeak = this->AsWeak(), CollisionData = MoveTemp(InCollisionData), NewCollisionKey]() mutable
 		{
 			check(IsInGameThread());
+			Diagnostics::FScopedCollisionTimer GameThreadTimer(Diagnostics::ECollisionPhase::GameThread);
 
 			auto Pinned = ThisWeak.Pin();
 
@@ -154,6 +161,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Bounds.ClearCachedValue();
 		if (!Bounds.HasUserSetBounds())
 		{
@@ -162,22 +170,25 @@ namespace RealtimeMesh
 	}
 
 	void FRealtimeMesh::InitializeLODs(FRealtimeMeshUpdateContext& UpdateContext, const TFixedLODArray<FRealtimeMeshLODConfig>& InLODConfigs)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (InLODConfigs.Num() == 0)
 		{
 			FMessageLog("RealtimeMesh").Error(LOCTEXT("RealtimeMeshLODCountError", "RealtimeMesh must have at least one LOD"));
 			return;
 		}
 
+		// The old LODs' collision goes with them.
+		UpdateContext.GetState().bNeedsCollisionUpdate = true;
+
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 			{
 				Proxy.Reset();
-			}, true /* Always need to dirty render state with this */);
+			});
 		}
 
-		check(InLODConfigs.Num() > 0);
 		LODs.Empty(InLODConfigs.Num());
 		for (int32 Index = 0; Index < InLODConfigs.Num(); Index++)
 		{
@@ -196,9 +207,10 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::AddLOD(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshLODConfig& LODConfig, FRealtimeMeshLODKey* OutLODKey)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (LODs.Num() >= REALTIME_MESH_MAX_LODS)
 		{
-			FMessageLog("RealtimeMesh").Error(FText::Format(LOCTEXT("RealtimeMeshLODCountError", "RealtimeMesh must have at most {0} LODs"),
+			FMessageLog("RealtimeMesh").Error(FText::Format(LOCTEXT("RealtimeMeshLODCountMaxError", "RealtimeMesh must have at most {0} LODs"),
 															FText::AsNumber(REALTIME_MESH_MAX_LODS)));
 			if (OutLODKey)
 			{
@@ -216,7 +228,7 @@ namespace RealtimeMesh
 			ProxyBuilder->AddMeshTask([NewLODIndex](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 			{
 				Proxy.AddLODIfNotExists(NewLODIndex);
-			}, true /* Always need to dirty render state with this */);
+			});
 		}
 		NewLOD->Initialize(UpdateContext, LODConfig);
 
@@ -228,6 +240,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::RemoveTrailingLOD(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODKey* OutNewLastLODKey)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (LODs.Num() < 2)
 		{
 			FMessageLog("RealtimeMesh").Error(LOCTEXT("RealtimeMeshLODCountError", "RealtimeMesh must have at least one LOD"));
@@ -240,13 +253,14 @@ namespace RealtimeMesh
 
 		const int32 RemovedLODIndex = LODs.Num() - 1;
 		LODs.RemoveAt(RemovedLODIndex);
+		MarkBoundsDirtyIfNotOverridden(UpdateContext);
 
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([RemovedLODIndex](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 			{
 				Proxy.RemoveLOD(RemovedLODIndex);
-			}, true /* Always need to dirty render state with this */);
+			});
 		}
 
 		if (OutNewLastLODKey)
@@ -257,91 +271,91 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::SetNaniteResources(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshNaniteResourcesPtr&& InNaniteResources)
 	{
-		// Create the update data for the GPU
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			FGCScopeGuard GCGuard;
-			
-			InNaniteResources->InitResources(Context->GetOwningMesh());
-			
-			ProxyBuilder->SetHasNaniteData(InNaniteResources.IsValid() && InNaniteResources->HasValidData());
-			
+			if (InNaniteResources.IsValid())
+			{
+				FGCScopeGuard GCGuard;
+				InNaniteResources->InitResources(Context->GetOwningMesh());
+			}
+
+			// Null resources clear the proxy's.
 			ProxyBuilder->AddMeshTask([NaniteResources = MoveTemp(InNaniteResources)](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.SetNaniteResources_RT(MoveTemp(NaniteResources));
-			}, true);
+			});
 		}
 	}
 
 	void FRealtimeMesh::ClearNaniteResources(FRealtimeMeshUpdateContext& UpdateContext)
-	{		
-		// Create the update data for the GPU
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			ProxyBuilder->SetHasNaniteData(false);
-			
 			ProxyBuilder->AddMeshTask([](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.ClearNaniteResources_RT();
-			}, true);
+			});
 		}
 	}
 
 
 	void FRealtimeMesh::SetDistanceField(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshDistanceField&& InDistanceField)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateContext.GetState().bDistanceFieldDirty = true;
-		// Create the update data for the GPU
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([DistanceField = MoveTemp(InDistanceField)](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.SetDistanceField(MoveTemp(DistanceField));
-			}, true);
+			});
 		}
 	}
 
 	void FRealtimeMesh::ClearDistanceField(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateContext.GetState().bDistanceFieldDirty = true;
-		// Create the update data for the GPU
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.ClearDistanceFieldData();
-			}, true);
+			});
 		}
 	}
 
 	void FRealtimeMesh::SetCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshCardRepresentation&& InCardRepresentation)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateContext.GetState().bCardRepresentationDirty = true;
-		// Create the update data for the GPU
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([CardRepresentation = MoveTemp(InCardRepresentation)](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.SetCardRepresentation(MoveTemp(CardRepresentation));
-			}, true);
+			});
 		}
 	}
 
 	void FRealtimeMesh::ClearCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext)
-	{		
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		UpdateContext.GetState().bCardRepresentationDirty = true;
-		// Create the update data for the GPU
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
 			ProxyBuilder->AddMeshTask([](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy) mutable
 			{
 				Proxy.ClearCardRepresentation();
-			}, true);
+			});
 		}
 	}
 
 	void FRealtimeMesh::SetupMaterialSlot(FRealtimeMeshUpdateContext& UpdateContext, int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		WithOwningMesh(Context, [&](URealtimeMesh* Mesh)
 		{
 			Mesh->SetupMaterialSlot(MaterialSlot, SlotName, InMaterial);
@@ -350,6 +364,7 @@ namespace RealtimeMesh
 
 	int32 FRealtimeMesh::GetMaterialIndex(const FRealtimeMeshLockContext& LockContext, FName MaterialSlotName) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<int32>(Context, INDEX_NONE, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterialIndex(MaterialSlotName);
@@ -358,6 +373,7 @@ namespace RealtimeMesh
 
 	FName FRealtimeMesh::GetMaterialSlotName(const FRealtimeMeshLockContext& LockContext, int32 Index) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<FName>(Context, NAME_None, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterialSlotName(Index);
@@ -366,6 +382,7 @@ namespace RealtimeMesh
 
 	bool FRealtimeMesh::IsMaterialSlotNameValid(const FRealtimeMeshLockContext& LockContext, FName MaterialSlotName) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<bool>(Context, false, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->IsMaterialSlotNameValid(MaterialSlotName);
@@ -374,6 +391,7 @@ namespace RealtimeMesh
 
 	FRealtimeMeshMaterialSlot FRealtimeMesh::GetMaterialSlot(const FRealtimeMeshLockContext& LockContext, int32 SlotIndex) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<FRealtimeMeshMaterialSlot>(Context, FRealtimeMeshMaterialSlot(), [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterialSlot(SlotIndex);
@@ -382,6 +400,7 @@ namespace RealtimeMesh
 
 	int32 FRealtimeMesh::GetNumMaterials(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<int32>(Context, 0, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetNumMaterials();
@@ -390,6 +409,7 @@ namespace RealtimeMesh
 
 	TArray<FName> FRealtimeMesh::GetMaterialSlotNames(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<TArray<FName>>(Context, {}, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterialSlotNames();
@@ -398,6 +418,7 @@ namespace RealtimeMesh
 
 	TArray<FRealtimeMeshMaterialSlot> FRealtimeMesh::GetMaterialSlots(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<TArray<FRealtimeMeshMaterialSlot>>(Context, {}, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterialSlots();
@@ -406,6 +427,7 @@ namespace RealtimeMesh
 
 	UMaterialInterface* FRealtimeMesh::GetMaterial(const FRealtimeMeshLockContext& LockContext, int32 SlotIndex) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return WithOwningMesh<UMaterialInterface*>(Context, nullptr, [&](URealtimeMesh* Mesh)
 		{
 			return Mesh->GetMaterial(SlotIndex);
@@ -414,6 +436,7 @@ namespace RealtimeMesh
 
 	bool FRealtimeMesh::HasRenderProxy(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		FScopeLock Lock(&RenderProxyLock);
 		return RenderProxy.IsValid();
 	}
@@ -437,10 +460,8 @@ namespace RealtimeMesh
 	{
 		check(IsInRenderingThread());
 
-		// Take a stable ref to the current published version. We don't hold the
-		// lock during the (potentially expensive) clone/apply/finalize work — RT
-		// commands serialize naturally, so two batches won't race here, but we
-		// still need the lock for the GT/RT publish swap.
+		// The lock isn't held during clone/apply: render commands serialize, so batches can't
+		// race here. It's only needed for the cross-thread publish swap.
 		FRealtimeMeshProxyPtr Current;
 		{
 			FScopeLock Lock(&RenderProxyLock);
@@ -452,22 +473,20 @@ namespace RealtimeMesh
 			return false;
 		}
 
-		// Lazy-COW: clone shares every LOD with the current published version
-		// until a task COWs along the path it touches.
+		// The clone shares every LOD until a task copies-on-write along the path it touches.
 		const TSharedRef<FRealtimeMeshProxy> Draft = Current->Clone();
 		for (const auto& Task : InTasks)
 		{
 			Task(RHICmdList, *Draft);
 		}
-		Draft->UpdatedCachedState(RHICmdList);
+		Draft->UpdateCachedState(RHICmdList);
 
-		// Atomic publish — scene proxies created after this point capture the
-		// new version; older scene proxies keep their captured reference and
-		// don't see this update at all (which is the intended behavior).
 		{
 			FScopeLock Lock(&RenderProxyLock);
 			RenderProxy = Draft;
 		}
+		Diagnostics::CountUpdatePathEvent(Diagnostics::EUpdatePathEvent::VersionPublished);
+		SceneProxyRegistry::OnVersionPublished(*this, *Current, Draft);
 
 		return true;
 	}
@@ -489,9 +508,8 @@ namespace RealtimeMesh
 			return ERealtimeMeshInPlaceApplyResult::NoProxy;
 		}
 
-		// Pass 1: resolve every target and confirm it's uniquely owned AND eligible. If any
-		// check fails we must not mutate anything in place — fall through to the publish
-		// path so the whole batch is applied consistently.
+		// All-or-nothing: if any target is shared or ineligible, nothing is mutated in place and
+		// the whole batch takes the publish path.
 		TArray<FRealtimeMeshBufferSetProxy*, TInlineAllocator<8>> Targets;
 		Targets.Reserve(InUpdates.Num());
 		bool bAllInPlace = true;
@@ -503,25 +521,29 @@ namespace RealtimeMesh
 				bAllInPlace = false;
 				break;
 			}
+			// Lumen captures the surface cache from static mesh batches and keeps it until the primitive is added
+			// again, so a Static buffer set's geometry changes go through a publish, which recreates for cards.
+			if (BufferSet->GetDrawType() == ERealtimeMeshSectionDrawType::Static && Current->HasCardRepresentation())
+			{
+				bAllInPlace = false;
+				break;
+			}
 			Targets.Add(BufferSet);
 		}
 
 		if (bAllInPlace)
 		{
-			// Pass 2: overwrite each stream's GPU contents in place. No clone, no publish,
-			// no vertex-factory reinit — the current published version (which the live scene
-			// proxy holds) is updated directly.
+			// Updates the version the live scene proxy holds directly.
 			for (int32 Index = 0; Index < InUpdates.Num(); ++Index)
 			{
 				const FRealtimeMeshInPlaceStreamUpdate& Update = InUpdates[Index];
 				Targets[Index]->UpdateStreamInPlace(RHICmdList, Update.UpdateData, Update.ElementOffset, Update.NumElements);
 			}
+			Diagnostics::CountUpdatePathEvent(Diagnostics::EUpdatePathEvent::InPlaceUpdateApplied);
 			return ERealtimeMeshInPlaceApplyResult::AppliedInPlace;
 		}
 
-		// Fallback: a live snapshot still shares one of the target nodes, or a target is no
-		// longer eligible (e.g. a Static buffer set or a changed element count). Clone,
-		// apply reallocating updates to the draft, and publish so the result is correct.
+		// Fallback: clone, apply reallocating updates and publish.
 		const TSharedRef<FRealtimeMeshProxy> Draft = Current->Clone();
 		for (const FRealtimeMeshInPlaceStreamUpdate& Update : InUpdates)
 		{
@@ -533,19 +555,21 @@ namespace RealtimeMesh
 				}
 			}
 		}
-		Draft->UpdatedCachedState(RHICmdList);
+		Draft->UpdateCachedState(RHICmdList);
 
 		{
 			FScopeLock Lock(&RenderProxyLock);
 			RenderProxy = Draft;
 		}
+		Diagnostics::CountUpdatePathEvent(Diagnostics::EUpdatePathEvent::VersionPublished);
+		SceneProxyRegistry::OnVersionPublished(*this, *Current, Draft);
 
 		return ERealtimeMeshInPlaceApplyResult::FellBackPublished;
 	}
 
 	void FRealtimeMesh::ResetInternal(FRealtimeMeshUpdateContext& UpdateContext, bool bRemoveRenderProxy)
 	{
-		FRealtimeMeshScopeGuardWriteCheck LockCheck(Context);
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 
 		ClearNaniteResources(UpdateContext);
 		
@@ -565,7 +589,7 @@ namespace RealtimeMesh
 				ProxyBuilder->AddMeshTask([](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 				{
 					Proxy.Reset();
-				}, true /* Always need to dirty render state with this */);
+				});
 			}
 		}
 
@@ -613,15 +637,11 @@ namespace RealtimeMesh
 			Ar << CollisionConfig;
 		}
 
-		// NOTE (GUARD-006): this RenderProxy read is intentionally left unlocked,
-		// unlike the rest of this file's locking discipline. Serialize runs at
-		// load time before the proxy is concurrently reachable, so no read lock is
-		// taken here by design.
+		// Unlocked on purpose: at load time the proxy isn't yet reachable from other threads.
 		if (Ar.IsLoading() && RenderProxy)
 		{
 			// ReSharper disable once CppExpressionWithoutSideEffects
 			CreateRenderProxy(true);
-			//MarkRenderStateDirty(true);
 		}
 
 		return true;
@@ -629,15 +649,15 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext) const
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			// Update existing LODs
 			for (int32 Index = 0; Index < LODs.Num(); Index++)
 			{
 				ProxyBuilder->AddMeshTask([Index](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 				{
 					Proxy.AddLODIfNotExists(Index);
-				}, true /* Always need to dirty render state with this */);
+				});
 				LODs[Index]->InitializeProxy(UpdateContext);
 			}
 		}
@@ -645,11 +665,9 @@ namespace RealtimeMesh
 
 	void FRealtimeMesh::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		// Only descend into LODs the update actually touched. FinalizeUpdate work is driven
-		// entirely by the bounds/stream dirty trees; an untouched LOD (and everything under
-		// it) can neither recompute bounds nor propagate a bounds change upward, so skipping
-		// it is behavior-preserving. A stream-only edit doesn't flag the bounds tree, so the
-		// stream tree must be consulted as well.
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Only descend into LODs the update touched. Stream-only edits don't flag the bounds
+		// tree, so check the stream trees too.
 		FRealtimeMeshUpdateState& State = UpdateContext.GetState();
 		for (const auto& LOD : LODs)
 		{
@@ -660,12 +678,11 @@ namespace RealtimeMesh
 			}
 		}
 
-		// Update bounds
 		if (UpdateContext.GetState().bNeedsBoundsUpdate && !Bounds.HasUserSetBounds())
 		{
-			// DUP-008: shared accumulate-hull helper (RealtimeMeshShared.h).
 			const TOptional<FBoxSphereBounds3f> NewBounds = AccumulateBounds(LODs,
 				[&UpdateContext](const FRealtimeMeshLODRef& LOD) { return LOD->GetLocalBounds(UpdateContext); });
+			// With no geometry, a unit sphere at the origin keeps the bounds valid for culling and the component.
 			Bounds.SetComputedBounds(NewBounds.IsSet() ?
 				*NewBounds :
 				FBoxSphereBounds3f(FSphere3f(FVector3f::ZeroVector, 1.0f)));
@@ -678,10 +695,8 @@ namespace RealtimeMesh
 
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context);
 
-		// Capture the proxy ref under RenderProxyLock. The final return must use this
-		// local rather than re-reading RenderProxy unlocked at the end of the function:
-		// Commit() below enqueues an RT command that reassigns RenderProxy under the same
-		// lock, and a non-atomic TSharedPtr read racing that write is UB.
+		// Return this captured ref, never an unlocked re-read: Commit() below enqueues a render
+		// command that reassigns RenderProxy, and racing that write is UB.
 		bool bReusedExisting = false;
 		FRealtimeMeshProxyPtr CapturedProxy;
 		{
@@ -692,16 +707,12 @@ namespace RealtimeMesh
 			}
 			else
 			{
-				// Empty bootstrap version. Subsequent Commit batches clone this and
-				// fill it in; readers prior to the first commit see a renderable-
-				// but-empty mesh.
+				// Empty bootstrap version; readers before the first commit see an empty mesh.
 				RenderProxy = MakeShareable(new FRealtimeMeshProxy(Context), FRealtimeMeshRenderThreadDeleter<FRealtimeMeshProxy>());
 			}
 			CapturedProxy = RenderProxy;
 		}
 
-		// An existing proxy was reused without recreation: no new bootstrap was published,
-		// so skip re-initialization/commit and return the captured ref directly.
 		if (bReusedExisting)
 		{
 			return CapturedProxy.ToSharedRef();
@@ -709,21 +720,9 @@ namespace RealtimeMesh
 
 		FRealtimeMeshUpdateContext UpdateContext(Context);
 		InitializeProxy(UpdateContext);
-		auto ProxyBuilder = UpdateContext.GetProxyBuilder();
-		// NOTE: do NOT ClearProxyRecreate here. In the old controller-style
-		// proxy this was safe because the scene proxy held a stable mutable
-		// controller that ProcessCommands populated before the first draw. In
-		// the version-captured model the very first scene proxy to grab this
-		// freshly-returned bootstrap will capture an *empty* version (the
-		// InitializeProxy tasks are queued as an RT command that hasn't run
-		// yet). Letting the broadcast fire after the publish completes drives
-		// MarkRenderStateDirty, which the engine handles by recreating the
-		// scene proxy against the now-populated version. The first scene proxy
-		// renders empty for one frame before being replaced — acceptable.
-		ProxyBuilder->Commit(this->AsShared());
+		// Components get no scene proxy for the empty bootstrap; this publish asks them to create one.
+		UpdateContext.Commit();
 
-		// Return the ref captured under RenderProxyLock above — NOT a fresh unlocked read
-		// of RenderProxy, which Commit() may have reassigned on the render thread.
 		return CapturedProxy.ToSharedRef();
 	}
 
@@ -733,7 +732,14 @@ namespace RealtimeMesh
 		return MakeShared<FRealtimeMeshSection>(Context, InKey);
 	}
 
-	FRealtimeMeshSectionGroupRef FRealtimeMesh::CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const
+	FRealtimeMeshBufferSetRef FRealtimeMesh::CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const
+	{
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		return CreateSectionGroup(InKey);
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
+	}
+
+	FRealtimeMeshBufferSetRef FRealtimeMesh::CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const
 	{
 		return MakeShared<FRealtimeMeshBufferSet>(Context, InKey);
 	}

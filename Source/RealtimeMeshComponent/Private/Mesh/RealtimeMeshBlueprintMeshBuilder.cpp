@@ -6,16 +6,12 @@
 #include "RealtimeMeshComponentModule.h"
 #include "Core/RealtimeMeshDataStream.h"
 #include "Logging/MessageLog.h"
+#include "UObject/Stack.h"
 
 #define LOCTEXT_NAMESPACE "RealtimeMesh"
 
-#define RMC_RATE_LIMIT_LOG(LogLine) \
-	static int32 CountTillNext = 0; \
-	if (CountTillNext <= 0) \
-	{ \
-		LogLine \
-		CountTillNext = 1000; \
-	} 
+// Runs LogLine (a braced block) the first time this call site is reached.
+#define RMC_LOG_ONCE(LogLine) UE_CALL_ONCE([]() LogLine)
 
 static TAutoConsoleVariable<int32> CVarRealtimeMeshStreamPoolMaxSizeThreshold(
 	TEXT("RealtimeMesh.StreamPool.MaxPoolSize"),
@@ -136,11 +132,7 @@ void URealtimeMeshStream::Initialize(const FRealtimeMeshStreamKey& StreamKey, ER
 {
 	ClearAccessors();
 
-	// DUP-012: the buffer-layout half of this switch duplicated GetBufferLayout()'s
-	// StreamType->layout mapping case-for-case (including the Triangle16/32 NumElements==1
-	// ensure and the empty-layout default). Delegate the layout construction to it and keep
-	// only the accessor-category mapping here. An unrecognized StreamType yields an invalid
-	// layout, reproducing the former default branch (Stream reset, accessors cleared).
+	// An unrecognized StreamType yields an invalid layout: Stream reset, accessors cleared.
 	const RealtimeMesh::FRealtimeMeshBufferLayout Layout = GetBufferLayout(StreamType, NumElements);
 	if (!Layout.IsValid())
 	{
@@ -157,9 +149,7 @@ void URealtimeMeshStream::Initialize(const FRealtimeMeshStreamKey& StreamKey, ER
 	case ERealtimeMeshSimpleStreamType::UInt16:
 	case ERealtimeMeshSimpleStreamType::Int32:
 	case ERealtimeMeshSimpleStreamType::UInt32:
-	// Triangle streams are integer element streams (TIndex3 = 3x uint16/uint32 elements);
-	// they were wrongly grouped with the packed vector types below, which asserted
-	// (CanConvert(uint16 <-> FVector4d)) on any Blueprint MakeStream(Triangle16/32).
+	// Triangle streams are integer element streams (TIndex3 = 3x uint16/uint32); vector accessors would assert on conversion.
 	case ERealtimeMeshSimpleStreamType::Triangle16:
 	case ERealtimeMeshSimpleStreamType::Triangle32:
 		SetupIntAccessors();
@@ -534,7 +524,7 @@ URealtimeMeshLocalBuilder* URealtimeMeshStreamSet::MakeLocalMeshBuilder(ERealtim
 URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::Initialize(ERealtimeMeshSimpleStreamConfig WantedTangents, ERealtimeMeshSimpleStreamConfig WantedTexCoords,
                                                                  bool bWants32BitIndices, ERealtimeMeshSimpleStreamConfig WantedPolyGroupType, bool bWantsColors, int32 WantedTexCoordChannels, bool bKeepExistingData)
 {	
-	const auto TangentType = WantedTexCoords == ERealtimeMeshSimpleStreamConfig::HighPrecision ?
+	const auto TangentType = WantedTangents == ERealtimeMeshSimpleStreamConfig::HighPrecision ?
 		RealtimeMesh::GetRealtimeMeshDataElementType<FPackedRGBA16N>() : 
 		RealtimeMesh::GetRealtimeMeshDataElementType<FPackedNormal>();
 	
@@ -559,37 +549,37 @@ URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::Initialize(ERealtimeMeshSi
 	EnsureInitialized();
 	check(Streams.IsValid());
 	
-	// Fixup triangles
+	// Convert any existing streams to the requested layouts.
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::Triangles))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(TriangleType, 3));
 	}
 
-	// Fixup depth only triangles
+	// Existing depth-only streams are kept as data, in the builder's formats.
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::DepthOnlyTriangles))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(TriangleType, 3));
 	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
-	// Fixup polygroups
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::PolyGroups))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(PolyGroupType, 1));
 	}
 
-	// Fixup depth only poly groups
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::DepthOnlyPolyGroups))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(PolyGroupType, 1));
 	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
-	// Fixup tangents
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::Tangents))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(TangentType, 2));
 	}
 
-	// Fixup tex coords
 	if (auto* Stream = Streams->Find(RealtimeMesh::FRealtimeMeshStreams::TexCoords))
 	{
 		bIsValid &= Stream->ConvertTo(RealtimeMesh::FRealtimeMeshBufferLayout(TexCoordType, WantedTexCoordChannels));
@@ -607,25 +597,29 @@ URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::Initialize(ERealtimeMeshSi
 	{
 		Builder->EmptyVertices();
 		Builder->EmptyTriangles();
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		if (Builder->HasDepthOnlyTriangles())
 		{
 			Builder->EmptyDepthOnlyTriangles();
 		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	}
 
-	// Setup colors
+	if (Builder->NumTriangles() == 0)
+	{
+		Builder->SetTriangleIndexType(TriangleType);
+	}
+
 	if (bWantsColors)
 	{
 		Builder->EnableColors();
 	}
 
-	// Setup tangents
 	if (WantedTangents != ERealtimeMeshSimpleStreamConfig::None)
 	{
 		Builder->EnableTangents(TangentType);
 	}
 
-	// Setup tex coords
 	if (WantedTexCoords != ERealtimeMeshSimpleStreamConfig::None && WantedTexCoordChannels > 0)
 	{
 		Builder->EnableTexCoords(TexCoordType, FMath::Clamp(WantedTexCoordChannels, 1, 4));
@@ -633,9 +627,7 @@ URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::Initialize(ERealtimeMeshSi
 
 	if (WantedPolyGroupType != ERealtimeMeshSimpleStreamConfig::None)
 	{
-		Builder->EnablePolyGroups(WantedTangents == ERealtimeMeshSimpleStreamConfig::HighPrecision ?
-			RealtimeMesh::GetRealtimeMeshDataElementType<uint32>() :
-			RealtimeMesh::GetRealtimeMeshDataElementType<uint16>());
+		Builder->EnablePolyGroups(PolyGroupType);
 	}
 
 	return this;
@@ -645,11 +637,11 @@ void URealtimeMeshLocalBuilder::RemoveStream(const FRealtimeMeshStreamKey& Strea
 {
 	if (StreamKey == RealtimeMesh::FRealtimeMeshStreams::Position || StreamKey == RealtimeMesh::FRealtimeMeshStreams::Triangles)
 	{
-		// Position / Triangles are required — drop the whole builder and let
-		// the next Initialize rebuild from scratch.
+		// Position/Triangles are required: drop the builder and let the next Initialize rebuild it.
 		Builder.Reset();
 	}
 
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	if (StreamKey == RealtimeMesh::FRealtimeMeshStreams::DepthOnlyTriangles)
 	{
 		DisableDepthOnlyTriangles();
@@ -659,6 +651,7 @@ void URealtimeMeshLocalBuilder::RemoveStream(const FRealtimeMeshStreamKey& Strea
 	{
 		DisablePolyGroups();
 	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	if (StreamKey == RealtimeMesh::FRealtimeMeshStreams::Tangents)
 	{
@@ -747,6 +740,7 @@ URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::DisableTexCoords()
 	return this;
 }
 
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::EnableDepthOnlyTriangles(bool bUse32BitIndices)
 {
 	if (ensure(Streams.IsValid() && Builder.IsValid()))
@@ -767,6 +761,7 @@ URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::DisableDepthOnlyTriangles(
 	}
 	return this;
 }
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 URealtimeMeshLocalBuilder* URealtimeMeshLocalBuilder::EnablePolyGroups(bool bUse32BitIndices)
 {
@@ -801,7 +796,7 @@ int32 URealtimeMeshLocalBuilder::AddTriangle(URealtimeMeshLocalBuilder*& OutBuil
 		}
 		return Builder->AddTriangle(UV0, UV1, UV2);
 	}
-	RMC_RATE_LIMIT_LOG({
+	RMC_LOG_ONCE({
 		FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_AddTriangle_InvalidBuilder", "AddTriangle: Builder not valid"));
 	});
 	return INDEX_NONE;
@@ -815,7 +810,7 @@ void URealtimeMeshLocalBuilder::SetTriangle(URealtimeMeshLocalBuilder*& OutBuild
 		Builder->SetTriangle(Index, UV0, UV1, UV2, PolyGroupIndex);
 		return;
 	}
-	RMC_RATE_LIMIT_LOG({
+	RMC_LOG_ONCE({
 		FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_SetTriangle_InvalidBuilder", "SetTriangle: Builder not valid"));
 	});
 }
@@ -838,7 +833,7 @@ void URealtimeMeshLocalBuilder::GetTriangle(URealtimeMeshLocalBuilder*& OutBuild
 	}
 
 	UV0 = UV1 = UV2 = PolyGroupIndex = 0;
-	RMC_RATE_LIMIT_LOG({
+	RMC_LOG_ONCE({
 		FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_GetTriangle_InvalidBuilder", "GetTriangle: Builder not valid"));
 	});
 }
@@ -880,7 +875,7 @@ int32 URealtimeMeshLocalBuilder::AddVertex(URealtimeMeshLocalBuilder*& OutBuilde
 		return Row;
 	}
 
-	RMC_RATE_LIMIT_LOG({
+	RMC_LOG_ONCE({
 		FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_AddVertex_InvalidBuilder", "AddVertex: Builder not valid"));
 	});
 	return INDEX_NONE;
@@ -898,8 +893,7 @@ void URealtimeMeshLocalBuilder::EditVertex(URealtimeMeshLocalBuilder*& OutBuilde
 			Builder->SetPosition(Index, FVector3f(Position));
 		}
 
-		// Normal & tangent share storage; if either flag is set, write both
-		// (preserving the other one we're not touching).
+		// Normal and tangent share storage, so write both, preserving whichever isn't being set.
 		if ((bWriteNormal || bWriteTangent) && Builder->HasTangents())
 		{
 			const FVector3f N = bWriteNormal ? FVector3f(Normal) : Builder->GetNormal(Index);
@@ -920,7 +914,7 @@ void URealtimeMeshLocalBuilder::EditVertex(URealtimeMeshLocalBuilder*& OutBuilde
 		return;
 	}
 
-	RMC_RATE_LIMIT_LOG({
+	RMC_LOG_ONCE({
 		FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_EditVertex_InvalidBuilder", "EditVertex: Builder not valid"));
 	});
 }
@@ -958,7 +952,7 @@ void URealtimeMeshLocalBuilder::GetVertex(URealtimeMeshLocalBuilder*& OutBuilder
 		Color = FColor::White;
 		UV0 = UV1 = UV2 = UV3 = FVector2D::ZeroVector;
 
-		RMC_RATE_LIMIT_LOG({
+		RMC_LOG_ONCE({
 			FMessageLog("RealtimeMesh").Error(LOCTEXT("MeshLocalBuilder_GetVertex_InvalidBuilder", "GetVertex: Builder not valid"));
 		});
 	}
@@ -978,8 +972,7 @@ URealtimeMeshStream* URealtimeMeshStreamPool::RequestStream(const FRealtimeMeshS
 	URealtimeMeshStream* NewStream = NewObject<URealtimeMeshStream>();
 	NewStream->Initialize(StreamKey, StreamType, NumElements);
 
-	// If we have allocated more streams than our safety threshold, drop our holds on the existing streams.
-	// This will allow them to be garbage-collected (eventually)
+	// Past the safety threshold, drop our holds on everything allocated so far so it can be GC'd.
 	if (!ensure(AllCreatedStreams.Num() < CVarRealtimeMeshStreamPoolMaxSizeThreshold.GetValueOnGameThread()))
 	{
 		UE_LOG(LogRealtimeMesh, Warning, TEXT("URealtimeMeshStreamPool Threshold of %d Allocated Streams exceeded! Releasing references to all current streams and forcing a garbage collection."), CVarRealtimeMeshStreamPoolMaxSizeThreshold.GetValueOnGameThread());
@@ -993,14 +986,19 @@ URealtimeMeshStream* URealtimeMeshStreamPool::RequestStream(const FRealtimeMeshS
 
 void URealtimeMeshStreamPool::ReturnStream(URealtimeMeshStream* Stream)
 {
-	if (ensure(Stream) && ensure(AllCreatedStreams.Contains(Stream)))
+	if (!Stream || !AllCreatedStreams.Contains(Stream))
 	{
-		Stream->Reset();
-		if (ensure(CachedStreams.Contains(Stream) == false))
-		{
-			CachedStreams.Add(Stream);
-		}
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnStream: %s was not allocated by this pool; ignored."), Stream ? *Stream->GetName() : TEXT("null"));
+		return;
 	}
+	if (CachedStreams.Contains(Stream))
+	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnStream: %s was already returned; ignored."), *Stream->GetName());
+		return;
+	}
+
+	Stream->Reset();
+	CachedStreams.Add(Stream);
 }
 
 URealtimeMeshStreamSet* URealtimeMeshStreamPool::RequestStreamSet()
@@ -1012,8 +1010,7 @@ URealtimeMeshStreamSet* URealtimeMeshStreamPool::RequestStreamSet()
 	
 	URealtimeMeshStreamSet* NewStreamSet = NewObject<URealtimeMeshStreamSet>();
 
-	// If we have allocated more streams than our safety threshold, drop our holds on the existing streams.
-	// This will allow them to be garbage-collected (eventually)
+	// Past the safety threshold, drop our holds on everything allocated so far so it can be GC'd.
 	if (!ensure(AllCreatedStreamSets.Num() < CVarRealtimeMeshStreamSetsPoolMaxSizeThreshold.GetValueOnGameThread()))
 	{
 		UE_LOG(LogRealtimeMesh, Warning, TEXT("URealtimeMeshStreamPool Threshold of %d Allocated StreamSets exceeded! Releasing references to all current streamssets and forcing a garbage collection."), CVarRealtimeMeshStreamSetsPoolMaxSizeThreshold.GetValueOnGameThread());
@@ -1027,14 +1024,19 @@ URealtimeMeshStreamSet* URealtimeMeshStreamPool::RequestStreamSet()
 
 void URealtimeMeshStreamPool::ReturnStreamSet(URealtimeMeshStreamSet* StreamSet)
 {
-	if (ensure(StreamSet) && ensure(AllCreatedStreamSets.Contains(StreamSet)))
+	if (!StreamSet || !AllCreatedStreamSets.Contains(StreamSet))
 	{
-		StreamSet->Reset();
-		if (ensure(CachedStreamSets.Contains(StreamSet) == false))
-		{
-			CachedStreamSets.Add(StreamSet);
-		}
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnStreamSet: %s was not allocated by this pool; ignored."), StreamSet ? *StreamSet->GetName() : TEXT("null"));
+		return;
 	}
+	if (CachedStreamSets.Contains(StreamSet))
+	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnStreamSet: %s was already returned; ignored."), *StreamSet->GetName());
+		return;
+	}
+
+	StreamSet->Reset();
+	CachedStreamSets.Add(StreamSet);
 }
 
 URealtimeMeshLocalBuilder* URealtimeMeshStreamPool::RequestMeshBuilder()
@@ -1046,8 +1048,7 @@ URealtimeMeshLocalBuilder* URealtimeMeshStreamPool::RequestMeshBuilder()
 	
 	URealtimeMeshLocalBuilder* NewBuilder = NewObject<URealtimeMeshLocalBuilder>();
 
-	// If we have allocated more streams than our safety threshold, drop our holds on the existing streams.
-	// This will allow them to be garbage-collected (eventually)
+	// Past the safety threshold, drop our holds on everything allocated so far so it can be GC'd.
 	if (!ensure(AllCreatedBuilders.Num() < CVarRealtimeMeshBuilderPoolMaxSizeThreshold.GetValueOnGameThread()))
 	{
 		UE_LOG(LogRealtimeMesh, Warning, TEXT("URealtimeMeshStreamPool Threshold of %d Allocated Builders exceeded! Releasing references to all current builders and forcing a garbage collection."), CVarRealtimeMeshBuilderPoolMaxSizeThreshold.GetValueOnGameThread());
@@ -1061,14 +1062,19 @@ URealtimeMeshLocalBuilder* URealtimeMeshStreamPool::RequestMeshBuilder()
 
 void URealtimeMeshStreamPool::ReturnMeshBuilder(URealtimeMeshLocalBuilder* Builder)
 {
-	if (ensure(Builder) && ensure(AllCreatedBuilders.Contains(Builder)))
+	if (!Builder || !AllCreatedBuilders.Contains(Builder))
 	{
-		Builder->Reset();
-		if (ensure(CachedBuilders.Contains(Builder) == false))
-		{
-			CachedBuilders.Add(Builder);
-		}
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnMeshBuilder: %s was not allocated by this pool; ignored."), Builder ? *Builder->GetName() : TEXT("null"));
+		return;
 	}
+	if (CachedBuilders.Contains(Builder))
+	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("URealtimeMeshStreamPool::ReturnMeshBuilder: %s was already returned; ignored."), *Builder->GetName());
+		return;
+	}
+
+	Builder->Reset();
+	CachedBuilders.Add(Builder);
 }
 
 void URealtimeMeshStreamPool::ReturnAllStreams()
@@ -1136,9 +1142,16 @@ URealtimeMeshStreamSet* URealtimeMeshStreamUtils::CopyStreamSetFromComponents(UR
 			RealtimeMesh::GetRealtimeMeshDataElementType<uint32>() : RealtimeMesh::GetRealtimeMeshDataElementType<uint16>() , 3)));
 	}	
 
-	// Components arrive with caller-controlled precision flags, so the builder
-	// type is runtime-determined.
+	// Runtime-typed builder: precision is chosen by the caller's flags.
 	RealtimeMesh::FRealtimeMeshDynamicBuilder Builder(Streams->GetStreamSet());
+	if (Builder.NumTriangles() == 0)
+	{
+		Builder.SetTriangleIndexType(Components.bUse32BitIndices ? RealtimeMesh::GetRealtimeMeshDataElementType<uint32>() : RealtimeMesh::GetRealtimeMeshDataElementType<uint16>());
+	}
+	if (Components.PolyGroups.Num() > 0 && !Builder.HasPolyGroups())
+	{
+		Builder.EnablePolyGroups(RealtimeMesh::GetRealtimeMeshDataElementType<uint16>());
+	}
 
 	const bool bHasTangents = Components.Normals.Num() > 0 || Components.Tangents.Num() > 0 || Components.Binormals.Num() > 0;
 	const int32 NumUVs = Components.UV3.Num() > 0 ? 4 : (Components.UV2.Num() > 0 ? 3 : (Components.UV1.Num() > 0 ? 2 : (Components.UV0.Num() > 0 ? 1 : 0)));
@@ -1161,15 +1174,16 @@ URealtimeMeshStreamSet* URealtimeMeshStreamUtils::CopyStreamSetFromComponents(UR
 	Builder.ReserveAdditionalVertices(Components.Positions.Num());
 	Builder.ReserveAdditionalTriangles(Components.Triangles.Num() / 3);
 
+	// The attribute arrays come from Blueprint and can be shorter than Positions: a vertex without an entry keeps the stream's default.
 	for (int32 Index = 0; Index < Components.Positions.Num(); Index++)
 	{
 		const int32 Row = Builder.AddVertex(FVector3f(Components.Positions[Index]));
 
-		if (Components.Normals.Num() > Row)
+		if (Components.Normals.IsValidIndex(Index))
 		{
-			if (Components.Tangents.Num() > 0)
+			if (Components.Tangents.IsValidIndex(Index))
 			{
-				if (Components.Binormals.Num() > 0)
+				if (Components.Binormals.IsValidIndex(Index))
 				{
 					Builder.SetTangents(Row, FVector3f(Components.Normals[Index]), FVector3f(Components.Binormals[Index]), FVector3f(Components.Tangents[Index]));
 				}
@@ -1180,37 +1194,38 @@ URealtimeMeshStreamSet* URealtimeMeshStreamUtils::CopyStreamSetFromComponents(UR
 			}
 			else
 			{
-				// Only normal supplied — preserve whatever tangent is currently set.
+				// Only normal supplied: preserve the current tangent.
 				Builder.SetTangents(Row, FVector3f(Components.Normals[Index]), Builder.GetTangent(Row));
 			}
 		}
 
-		if (Components.Colors.Num() > Row)
+		if (Components.Colors.IsValidIndex(Index))
 		{
 			Builder.SetColor(Row, Components.Colors[Index]);
 		}
 
-		// Write each supplied UV channel through the dynamic builder.
 		if (Builder.HasTexCoords())
 		{
 			const int32 NumChannels = Builder.NumTexCoordChannels();
-			if (NumChannels > 0 && Components.UV0.Num() > Row) Builder.SetTexCoord(Row, 0, FVector2f(Components.UV0[Index]));
-			if (NumChannels > 1 && Components.UV1.Num() > Row) Builder.SetTexCoord(Row, 1, FVector2f(Components.UV1[Index]));
-			if (NumChannels > 2 && Components.UV2.Num() > Row) Builder.SetTexCoord(Row, 2, FVector2f(Components.UV2[Index]));
-			if (NumChannels > 3 && Components.UV3.Num() > Row) Builder.SetTexCoord(Row, 3, FVector2f(Components.UV3[Index]));
+			if (NumChannels > 0 && Components.UV0.IsValidIndex(Index)) Builder.SetTexCoord(Row, 0, FVector2f(Components.UV0[Index]));
+			if (NumChannels > 1 && Components.UV1.IsValidIndex(Index)) Builder.SetTexCoord(Row, 1, FVector2f(Components.UV1[Index]));
+			if (NumChannels > 2 && Components.UV2.IsValidIndex(Index)) Builder.SetTexCoord(Row, 2, FVector2f(Components.UV2[Index]));
+			if (NumChannels > 3 && Components.UV3.IsValidIndex(Index)) Builder.SetTexCoord(Row, 3, FVector2f(Components.UV3[Index]));
 		}
 	}
 
+	// A trailing partial triangle is ignored.
+	const int32 NumTriangleIndices = Components.Triangles.Num() - Components.Triangles.Num() % 3;
 	if (Components.PolyGroups.Num() > 0)
 	{
-		for (int32 Index = 0; Index < Components.Triangles.Num(); Index+=3)
+		for (int32 Index = 0; Index < NumTriangleIndices; Index+=3)
 		{
 			Builder.AddTriangle(Components.Triangles[Index + 0], Components.Triangles[Index + 1], Components.Triangles[Index + 2], Components.PolyGroups.IsValidIndex(Index / 3) ? Components.PolyGroups[Index / 3] : 0);
 		}	
 	}
 	else
 	{		
-		for (int32 Index = 0; Index < Components.Triangles.Num(); Index+=3)
+		for (int32 Index = 0; Index < NumTriangleIndices; Index+=3)
 		{
 			Builder.AddTriangle(Components.Triangles[Index + 0], Components.Triangles[Index + 1], Components.Triangles[Index + 2]);
 		}
@@ -1218,9 +1233,38 @@ URealtimeMeshStreamSet* URealtimeMeshStreamUtils::CopyStreamSetFromComponents(UR
 	return Streams;
 }
 
+// Blueprint input: a bad row, row index or element index warns on the calling node and does nothing.
+static bool CheckElementRow(const FRealtimeMeshStreamRowPtr& Row, const TCHAR* Function)
+{
+	if (!Row.IsValid())
+	{
+		FFrame::KismetExecutionMessage(*FString::Printf(TEXT("%s: Row is not a valid row of a stream"), Function), ELogVerbosity::Warning);
+		return false;
+	}
+	return true;
+}
+
+template <typename AccessorType>
+static bool CheckElementIndex(const TArray<AccessorType>& Accessors, int32 Index, int32 ElementIdx, const TCHAR* Function)
+{
+	if (!Accessors.IsValidIndex(ElementIdx))
+	{
+		FFrame::KismetExecutionMessage(*FString::Printf(TEXT("%s: element index %d is out of range (the stream has %d elements of this type per row)"),
+			Function, ElementIdx, Accessors.Num()), ELogVerbosity::Warning);
+		return false;
+	}
+	if (!Accessors[ElementIdx].IsValidIndex(Index))
+	{
+		FFrame::KismetExecutionMessage(*FString::Printf(TEXT("%s: row index %d is out of range (the stream has %d rows)"),
+			Function, Index, Accessors[ElementIdx].Num()), ELogVerbosity::Warning);
+		return false;
+	}
+	return true;
+}
+
 const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetIntElement(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, int32 NewValue)
 {
-	if (Row.IsValid() && Row.Stream->IntAccessors.Num() > ElementIdx)
+	if (CheckElementRow(Row, TEXT("SetIntElement")) && CheckElementIndex(Row.Stream->IntAccessors, Index, ElementIdx, TEXT("SetIntElement")))
 	{
 		Row.Stream->IntAccessors[ElementIdx].Set(Index, NewValue);
 	}
@@ -1229,7 +1273,7 @@ const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetIntElement(const F
 
 const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetFloatElement(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, float NewValue)
 {
-	if (Row.IsValid() && Row.Stream->FloatAccessors.Num() > ElementIdx)
+	if (CheckElementRow(Row, TEXT("SetFloatElement")) && CheckElementIndex(Row.Stream->FloatAccessors, Index, ElementIdx, TEXT("SetFloatElement")))
 	{
 		Row.Stream->FloatAccessors[ElementIdx].Set(Index, NewValue);
 	}
@@ -1238,7 +1282,7 @@ const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetFloatElement(const
 
 const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector2Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FVector2D NewValue)
 {
-	if (Row.IsValid() && Row.Stream->Vector2Accessors.Num() > ElementIdx)
+	if (CheckElementRow(Row, TEXT("SetVector2Element")) && CheckElementIndex(Row.Stream->Vector2Accessors, Index, ElementIdx, TEXT("SetVector2Element")))
 	{
 		Row.Stream->Vector2Accessors[ElementIdx].Set(Index, NewValue);
 	}
@@ -1247,7 +1291,7 @@ const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector2Element(con
 
 const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector3Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FVector NewValue)
 {
-	if (Row.IsValid() && Row.Stream->Vector3Accessors.Num() > ElementIdx)
+	if (CheckElementRow(Row, TEXT("SetVector3Element")) && CheckElementIndex(Row.Stream->Vector3Accessors, Index, ElementIdx, TEXT("SetVector3Element")))
 	{
 		Row.Stream->Vector3Accessors[ElementIdx].Set(Index, NewValue);
 	}
@@ -1256,7 +1300,7 @@ const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector3Element(con
 
 const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector4Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FVector4 NewValue)
 {
-	if (Row.IsValid() && Row.Stream->Vector4Accessors.Num() > ElementIdx)
+	if (CheckElementRow(Row, TEXT("SetVector4Element")) && CheckElementIndex(Row.Stream->Vector4Accessors, Index, ElementIdx, TEXT("SetVector4Element")))
 	{
 		Row.Stream->Vector4Accessors[ElementIdx].Set(Index, NewValue);
 	}
@@ -1266,7 +1310,7 @@ const FRealtimeMeshStreamRowPtr& URealtimeMeshStreamUtils::SetVector4Element(con
 int32 URealtimeMeshStreamUtils::GetIntElement(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FRealtimeMeshStreamRowPtr& OutRow)
 {
 	OutRow = Row;
-	if (ensure(Row.IsValid() && Row.Stream->IntAccessors.Num() > ElementIdx))
+	if (CheckElementRow(Row, TEXT("GetIntElement")) && CheckElementIndex(Row.Stream->IntAccessors, Index, ElementIdx, TEXT("GetIntElement")))
 	{
 		return Row.Stream->IntAccessors[ElementIdx].Get(Index);
 	}
@@ -1276,7 +1320,7 @@ int32 URealtimeMeshStreamUtils::GetIntElement(const FRealtimeMeshStreamRowPtr& R
 float URealtimeMeshStreamUtils::GetFloatElement(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FRealtimeMeshStreamRowPtr& OutRow)
 {
 	OutRow = Row;
-	if (ensure(Row.IsValid() && Row.Stream->FloatAccessors.Num() > ElementIdx))
+	if (CheckElementRow(Row, TEXT("GetFloatElement")) && CheckElementIndex(Row.Stream->FloatAccessors, Index, ElementIdx, TEXT("GetFloatElement")))
 	{
 		return Row.Stream->FloatAccessors[ElementIdx].Get(Index);
 	}
@@ -1286,7 +1330,7 @@ float URealtimeMeshStreamUtils::GetFloatElement(const FRealtimeMeshStreamRowPtr&
 FVector2D URealtimeMeshStreamUtils::GetVector2Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FRealtimeMeshStreamRowPtr& OutRow)
 {
 	OutRow = Row;
-	if (ensure(Row.IsValid() && Row.Stream->Vector2Accessors.Num() > ElementIdx))
+	if (CheckElementRow(Row, TEXT("GetVector2Element")) && CheckElementIndex(Row.Stream->Vector2Accessors, Index, ElementIdx, TEXT("GetVector2Element")))
 	{
 		return Row.Stream->Vector2Accessors[ElementIdx].Get(Index);
 	}
@@ -1296,7 +1340,7 @@ FVector2D URealtimeMeshStreamUtils::GetVector2Element(const FRealtimeMeshStreamR
 FVector URealtimeMeshStreamUtils::GetVector3Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FRealtimeMeshStreamRowPtr& OutRow)
 {
 	OutRow = Row;
-	if (ensure(Row.IsValid() && Row.Stream->Vector3Accessors.Num() > ElementIdx))
+	if (CheckElementRow(Row, TEXT("GetVector3Element")) && CheckElementIndex(Row.Stream->Vector3Accessors, Index, ElementIdx, TEXT("GetVector3Element")))
 	{
 		return Row.Stream->Vector3Accessors[ElementIdx].Get(Index);
 	}
@@ -1306,7 +1350,7 @@ FVector URealtimeMeshStreamUtils::GetVector3Element(const FRealtimeMeshStreamRow
 FVector4 URealtimeMeshStreamUtils::GetVector4Element(const FRealtimeMeshStreamRowPtr& Row, int32 Index, int32 ElementIdx, FRealtimeMeshStreamRowPtr& OutRow)
 {
 	OutRow = Row;
-	if (ensure(Row.IsValid() && Row.Stream->Vector4Accessors.Num() > ElementIdx))
+	if (CheckElementRow(Row, TEXT("GetVector4Element")) && CheckElementIndex(Row.Stream->Vector4Accessors, Index, ElementIdx, TEXT("GetVector4Element")))
 	{
 		return Row.Stream->Vector4Accessors[ElementIdx].Get(Index);
 	}
@@ -1316,3 +1360,4 @@ FVector4 URealtimeMeshStreamUtils::GetVector4Element(const FRealtimeMeshStreamRo
 
 
 #undef LOCTEXT_NAMESPACE
+#undef RMC_LOG_ONCE

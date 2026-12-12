@@ -3,7 +3,7 @@ title: RealtimeMesh Simple
 description: "URealtimeMeshSimple, the StreamSet-driven mesh type: create and update buffer sets, read data back, and use it from Blueprint."
 ---
 
-`URealtimeMeshSimple` is the main RMC mesh type and the one to reach for unless another [mesh type](../) obviously fits better.
+`URealtimeMeshSimple` is the main RMC mesh type, and the one to use unless another [mesh type](../) clearly fits better.
 
 You build a [StreamSet](../../keyconcepts/streams/) with the [mesh builder](../../keyconcepts/mesh-local-builder/), hand it over, and RMC turns it into GPU buffers, sections, and optionally collision. It exposes RMC's whole feature set: any vertex format you like, automatic sections from poly groups, [LODs](../../component-core/lods/), and the cheapest update paths available.
 
@@ -49,6 +49,8 @@ RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
 
 `CreateBufferSet` returns a `TFuture<ERealtimeMeshProxyUpdateStatus>` that completes once the render thread has caught up. Ignore it for fire-and-forget updates, or chain onto it if you need to know when the mesh is actually on screen.
 
+If the same code runs again later (every frame, or each time your data changes), use `CreateOrUpdateBufferSet` instead. It creates the buffer set the first time and replaces its data after that, keeping the config and sections it already has. See [Updating Mesh Data](../../component-core/updating-mesh-data/).
+
 ### Two ways to pass the StreamSet
 
 Both `CreateBufferSet` and `UpdateBufferSet` come in two flavours:
@@ -73,111 +75,56 @@ There is also a no-data version, `CreateBufferSet(GroupKey, InConfig, bShouldAut
 
 If your StreamSet has **poly groups** (you tagged each triangle with a group number through the builder), creating the buffer set makes one section per group automatically. You do not declare sections at all.
 
-This is controlled by `bShouldAutoCreateSectionsForPolyGroups`, which defaults to `true`.
-
-The section keys are derived from the buffer set key and the group number, so you can find them afterwards and point each at a material slot:
+Each section draws with the material slot that has the same number as its poly group, so set up one slot per group and you are done:
 
 ```cpp
 Builder.EnablePolyGroups();
-Builder.AddTriangle(V0, V1, V2, /*PolyGroup*/ 0);   // becomes the section for group 0
-Builder.AddTriangle(V2, V1, V0, /*PolyGroup*/ 1);   // becomes the section for group 1
+Builder.AddTriangle(V0, V1, V2, /*PolyGroup*/ 0);   // becomes the section for group 0, drawn with slot 0
+Builder.AddTriangle(V2, V1, V0, /*PolyGroup*/ 1);   // becomes the section for group 1, drawn with slot 1
 
-RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-
-// Point each one at a material slot.
-const FRealtimeMeshSectionKey Section0 = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0);
-const FRealtimeMeshSectionKey Section1 = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 1);
-RealtimeMesh->UpdateSectionConfig(Section0, FRealtimeMeshSectionConfig(0));
-RealtimeMesh->UpdateSectionConfig(Section1, FRealtimeMeshSectionConfig(1));
+RealtimeMesh->SetupMaterialSlot(0, "PrimaryMaterial");
+RealtimeMesh->SetupMaterialSlot(1, "SecondaryMaterial");
+RealtimeMesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet));
 ```
 
-You can toggle the behaviour per buffer set at runtime with `SetShouldAutoCreateSectionsForPolyGroups(GroupKey, bNewValue)` and check it with `ShouldAutoCreateSectionsForPolygonGroups(GroupKey)`.
+The section keys are derived from the buffer set key and the group number (`FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 1)`), so you can find a section afterwards to give it another material slot. See [Materials](../../component-core/materials/).
+
+To turn this off per buffer set, see [Buffer Sets & Sections](../../component-core/sections/#sections-created-for-you).
 
 `ARealtimeMeshExample_Simple_MultipleSections` (`Source/RealtimeMeshExamples/Private/Simple/RealtimeMeshExample_Simple_MultipleSections.cpp`) packs several poly group sections into one buffer set, each on its own material slot.
 
-## Updating a buffer set
+## Updating, reading back, and async builds
 
-To replace the geometry, build a new StreamSet and call `UpdateBufferSet`, which has the same two flavours:
+Replace the geometry with `UpdateBufferSet` (same two flavours as `CreateBufferSet`), edit values in place with `EditMeshInPlace` and `EditMeshInPlaceRanged` (cheapest on a CPU-writable buffer set: a Dynamic one, or a Static one with `bCPUWritable` set), read data with `ProcessMesh`, and build heavy geometry off the game thread with `DoOnAsyncThread`. The update calls themselves are safe from any thread. All of these are covered in [Updating Mesh Data](../../component-core/updating-mesh-data/).
 
-```cpp
-if (RealtimeMesh->GetBufferSets(FRealtimeMeshLODKey(0)).Contains(GroupKey))
-{
-    RealtimeMesh->UpdateBufferSet(GroupKey, StreamSet);   // or MoveTemp(StreamSet)
-}
-else
-{
-    RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-}
-```
+`HasBufferSet` and `HasSection` tell you whether a key exists, without logging anything when it doesn't. `GetBufferSetConfig` and `UpdateBufferSetConfig` read or change a buffer set's config after it is created.
 
-That create-or-update pattern is what `ARealtimeMeshExample_Simple_DynamicUpdate` (`Source/RealtimeMeshExamples/Private/Simple/RealtimeMeshExample_Simple_DynamicUpdate.cpp`) does to ripple a grid every frame.
+## Collision, Lumen and Nanite
 
-For per-frame vertex animation though, rebuilding the whole StreamSet is more work than you need. See the fast paths below.
+**Collision.** Add simple shapes with `SetSimpleGeometry`, or flag sections with `bShouldCreateCollision` so their rendered triangles become collision. Sections made for you from poly groups don't create collision until you flag them with `UpdateSectionConfig`. See [Collision](../../component-core/collision/).
 
-## Editing in place
-
-When only vertex values change and the shape stays fixed, you can edit the CPU data in place and upload only the buffers you touched. No reallocation, no render proxy rebuild:
+**Lumen and Nanite (Pro).** A runtime mesh has no distance field, Lumen cards or Nanite data until you make them. Each is one call on the mesh you already built:
 
 ```cpp
-RealtimeMesh->EditMeshInPlace(GroupKey,
-    [](FRealtimeMeshStreamSet& Streams) -> TSet<FRealtimeMeshStreamKey>
-    {
-        FRealtimeMeshStream* Positions = Streams.Find(FRealtimeMeshStreams::Position);
-        // ... change Positions in place ...
-        return { FRealtimeMeshStreams::Position };   // say which streams you changed
-    });
+#include "RealtimeMeshSDFLibrary.h"     // RealtimeMeshExt
+#include "RealtimeMeshNaniteLibrary.h"  // RealtimeMeshNanite
+
+// Distance field and Lumen cards. The key picks the LOD; every visible section in it is covered.
+URealtimeMeshSDFLibrary::GenerateAndApplyLumenAsync(RealtimeMesh, GroupKey);
+
+// Nanite, built from the visible sections of LOD 0.
+URealtimeMeshNaniteLibrary::GenerateAndApplyNaniteAsync(RealtimeMesh);
 ```
 
-`EditMeshInPlaceRanged` goes one step further. Your callback returns each changed stream mapped to the half-open element range `[lower, upper)` it touched, and RMC only uploads that slice of the GPU buffer.
-
-Both need the buffer set to use the **Dynamic** draw type, so create it with `FRealtimeMeshBufferSetConfig(ERealtimeMeshSectionDrawType::Dynamic)`. Anything that is not eligible for the fast path falls back to a normal update, so your results are always correct either way.
-
-`ARealtimeMeshExample_Simple_FastUpdate` (`Source/RealtimeMeshExamples/Private/Simple/RealtimeMeshExample_Simple_FastUpdate.cpp`) demonstrates both. For the whole picture on update strategies, see [Updating Mesh Data](../../component-core/updating-mesh-data/).
-
-## Reading data back
-
-`ProcessMesh` calls your callback with a buffer set's StreamSet while the lock is held, so you can inspect the data without it escaping:
-
-```cpp
-RealtimeMesh->ProcessMesh(GroupKey, [](const FRealtimeMeshStreamSet& Streams)
-{
-    // Read positions, indices, and so on. Don't stash the reference.
-});
-```
-
-If the buffer set does not exist, the callback simply is not called. There is a matching `ProcessBufferSet` that hands you the buffer set object rather than just its streams.
-
-## Building on a background thread
-
-Building a StreamSet is pure CPU work with no `UObject` access, so it is safe to do on a worker thread and commit on the game thread. RMC ships helpers for exactly that:
-
-```cpp
-// 1) Build the expensive StreamSet off the game thread.
-TFuture<FRealtimeMeshStreamSet> BuildFuture = DoOnAsyncThread([]()
-{
-    return BuildGridStreamSet();   // your own CPU-only builder function
-});
-
-// 2) Hop back to the game thread to commit it.
-ContinueOnGameThread(MoveTemp(BuildFuture),
-    [WeakMesh](TFuture<FRealtimeMeshStreamSet>&& Result)
-    {
-        if (URealtimeMeshSimple* Mesh = WeakMesh.Get())
-        {
-            Mesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("AsyncMesh")), Result.Get());
-        }
-    });
-```
-
-The helpers are in `Core/RealtimeMeshFuture.h`, and `ARealtimeMeshExample_Simple_AsyncBuild` (`Source/RealtimeMeshExamples/Private/Simple/RealtimeMeshExample_Simple_AsyncBuild.cpp`) shows the pattern in full.
+Both read the geometry as it is when you call them, so call them again after you change the mesh. Both have Blueprint nodes, **Generate And Apply Lumen** and **Generate And Apply Nanite**. See [Lumen Cards](../../rendering/lumen-cards/) and [Runtime Nanite](../../rendering/nanite/).
 
 ## Using it from Blueprint
 
-Simple is Blueprintable, and most of what is above is available without writing any C++.
+Start with the **Initialize Realtime Mesh Simple** node, passing your `URealtimeMeshComponent`. From there you work with a `URealtimeMeshStreamSet` object, which is the Blueprint-friendly wrapper around the same mesh data. The `ARealtimeMeshActor` helper nodes **Make Stream**, **Make Stream Set**, and **Make Mesh Builder** are how you build geometry in a graph. For boxes, flat grids and spheres, the **Append Box Mesh**, **Append Grid Mesh** and **Append Sphere Mesh** nodes add a whole shape to a stream set in one step (see [Basic Shapes](../../mesh-tools/basic-shapes/)).
 
-Start with the **Initialize Realtime Mesh Simple** node, passing your owner. From there you work with a `URealtimeMeshStreamSet` object, which is the Blueprint-friendly wrapper around the same mesh data. The `ARealtimeMeshActor` helper nodes **Make Stream**, **Make Stream Set**, and **Make Mesh Builder** are how you build geometry in a graph.
+The **Create Buffer Set** and **Update Buffer Set** nodes take that stream set object plus an **On Complete** pin, which fires when the update has actually landed. Blueprint has no futures, so this callback is how you find out an update finished.
 
-The **Create Buffer Set** and **Update Buffer Set** nodes take that stream set object plus an **On Complete** pin, which fires when the update has actually landed. Blueprint has no futures, so this callback is how you find out an update finished:
+If the same graph runs more than once (on a timer, or each time your data changes), use **Create Or Update Buffer Set** instead. It creates the buffer set the first time and replaces its data after that, so you don't need to track whether it exists yet.
 
 ```cpp
 // The C++ signatures behind the Blueprint nodes:
@@ -193,8 +140,12 @@ FRealtimeMeshBufferSetKey CreateBufferSetUnique(const FRealtimeMeshLODKey& LODKe
 void UpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey,
                      URealtimeMeshStreamSet* MeshData,
                      const FRealtimeMeshManagedCompletionCallback& OnComplete);
+
+// Config is only used when the buffer set is created.
+void CreateOrUpdateBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey,
+                     URealtimeMeshStreamSet* MeshData,
+                     const FRealtimeMeshBufferSetConfig& Config,
+                     const FRealtimeMeshManagedCompletionCallback& OnComplete);
 ```
 
-`Set Should Auto Create Sections For Poly Groups` and `Should Auto Create Sections For Polygon Groups` are exposed too.
-
-> If you have older graphs using the **Create Section Group** or **Update Section Group** nodes, those still exist and still work. They just show a deprecation warning. The **Buffer Set** nodes are the same functions under a clearer name.
+`Set Should Auto Create Sections For Poly Groups` and `Should Auto Create Sections For Poly Groups` are exposed too.

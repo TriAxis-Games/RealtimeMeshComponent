@@ -4,6 +4,10 @@
 
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
+#include "Logging/LogMacros.h"
+
+/** Log category for the example actors in RealtimeMeshExamples and RealtimeMeshProExamples. */
+REALTIMEMESHEXAMPLES_API DECLARE_LOG_CATEGORY_EXTERN(LogRealtimeMeshExamples, Log, All);
 
 class FRealtimeMeshExamplesModule : public IModuleInterface
 {

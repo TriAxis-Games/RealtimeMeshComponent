@@ -5,57 +5,61 @@ description: Generate a Lumen card representation for a RealtimeMesh at runtime,
 
 Lumen does not light your mesh directly. It builds a **surface cache**, and it fills that cache using the mesh's **card representation**: a small set of oriented planes that roughly approximate the surface.
 
-Static meshes get their cards at cook time. A Realtime Mesh has none until you generate one, and with no cards Lumen has nothing to capture. The mesh ends up missing or plainly wrong under Lumen GI. If your procedural geometry looks unlit or strangely dark, this is usually why.
+Static meshes get their cards at cook time. A Realtime Mesh has none until you generate one, and with no cards Lumen has nothing to capture. The mesh ends up missing or wrong under Lumen GI. If your procedural geometry looks unlit or strangely dark, this is usually why.
 
-RMC generates cards with the standalone `RealtimeMeshSDF` module and applies them through `RealtimeMeshExt`, mirroring the [distance field](../distance-fields/) path.
-
-In practice you almost always want both a distance field and cards, because Lumen needs both, so the recommended path generates them together.
+RMC generates cards with the `RealtimeMeshSDF` module and applies them through `RealtimeMeshExt`, mirroring the [distance field](../distance-fields/) path. Lumen needs both a distance field and cards, so the recommended path generates them together.
 
 ## What you need first
 
 - **Lumen GI** enabled, in Project Settings under Engine, Rendering, Global Illumination.
 - **Generate Mesh Distance Fields** enabled. Lumen consumes both the distance field and the cards. Cards on their own, with no distance field, are not enough to light the mesh.
-- The GPU card path needs a real rendering context and does not run under `-NullRHI`. There is a CPU path for background use.
+- Nothing else. Like the distance field, cards are generated on the GPU when there is one and on the CPU otherwise.
 
 ## The easy way: URealtimeMeshSDFLibrary
 
-`URealtimeMeshSDFLibrary` (in `RealtimeMeshExt`, header `RealtimeMeshSDFLibrary.h`) generates a card representation on the GPU and applies it so Lumen's surface cache uses it.
+`URealtimeMeshSDFLibrary` (in `RealtimeMeshExt`, header `RealtimeMeshSDFLibrary.h`) generates a card representation and applies it so Lumen's surface cache uses it.
 
-It works on a buffer set, identified by an `FRealtimeMeshBufferSetKey`. Every entry point has a C++ `Async` form returning a `TFuture`, and a Blueprint callable form with a completion callback.
+It follows the same rules as the [distance field functions](../distance-fields/#the-easy-way-urealtimemeshsdflibrary): it takes any managed mesh (Simple, Procedural, Dynamic) and an `FRealtimeMeshBufferSetKey`, it uses the visible sections of every buffer set in that key's LOD, it runs on the GPU or the CPU (`r.RealtimeMesh.SDF.Device` picks), only the newest request for a mesh is applied, and a request a newer one replaced completes with `Superseded`. Every entry point has a C++ `Async` form returning a `TFuture`, and a Blueprint callable form with a completion callback.
 
 ```cpp
 #include "RealtimeMeshSDFLibrary.h"
 
-// Mesh is a URealtimeMeshSimple*, Key identifies the buffer set.
+// Mesh is a URealtimeMeshSimple* (or any URealtimeMeshManaged*), Key names one of its buffer sets.
 URealtimeMeshSDFLibrary::GenerateAndApplyCardsAsync(Mesh, Key, /*MaxCards*/ 12, /*VolumeResolutionScale*/ 1.0f)
     .Next([](ERealtimeMeshProxyUpdateStatus Status)
     {
-        UE_LOG(LogTemp, Log, TEXT("Lumen cards applied (status %d)."), static_cast<int32>(Status));
+        UE_LOG(LogTemp, Log, TEXT("Lumen cards done (status %d)."), static_cast<int32>(Status));
     });
 ```
 
-`GenerateAndApplyCardsFromResidentAsync` builds the cards from the render proxy's buffers already on the GPU, with no geometry re-upload. Same resident fast path as the distance field library.
+The cards are placed from a distance field built for the purpose, on the GPU and the CPU alike, and `VolumeResolutionScale` sets that field's detail. `MaxCards` has to be at least 1 and `VolumeResolutionScale` above 0; other values log a warning and generate nothing. In Blueprint the pins default to 12 cards and a scale of 1.
+
+`GenerateAndApplyCardsFromResidentAsync` builds the cards from the render proxy's buffers already on the GPU, with no geometry re-upload, with the same fallback as the distance field version.
+
+A cards request only replaces an older cards request. It doesn't cancel a distance field request that is still running, and the other way around.
 
 ### Doing everything Lumen needs in one call
 
-Since Lumen wants both representations, `GenerateAndApplyLumenFromResidentAsync` builds and applies **the distance field and the cards together**, from resident GPU buffers, completing once both are in place:
+Since Lumen wants both representations, `GenerateAndApplyLumenAsync` builds and applies **the distance field and the cards together**, completing once both are in place:
 
 ```cpp
-URealtimeMeshSDFLibrary::GenerateAndApplyLumenFromResidentAsync(
+URealtimeMeshSDFLibrary::GenerateAndApplyLumenAsync(
         Mesh, Key, /*ResolutionScale*/ 1.0f, /*MaxCards*/ 12)
     .Next([](ERealtimeMeshProxyUpdateStatus Status)
     {
-        UE_LOG(LogTemp, Log, TEXT("Full Lumen (DF + cards) applied (status %d)."), static_cast<int32>(Status));
+        UE_LOG(LogTemp, Log, TEXT("Distance field and cards done (status %d)."), static_cast<int32>(Status));
     });
 ```
 
-**This is the call you want** if your goal is simply "make my dynamic mesh light correctly under Lumen". One call, and the SDF volume gets built once and shared between the distance field and the cards rather than computed twice.
+**Use this call** if all you want is a dynamic mesh that lights correctly under Lumen. It builds the volume once and shares it between the distance field and the cards, instead of computing it twice. `GenerateAndApplyLumenFromResidentAsync` does the same from the GPU buffers.
+
+A Lumen request counts as both kinds: it replaces older distance field and cards requests still running. It completes with `NoProxy` if either part failed, `Updated` if either part was applied, and `Superseded` if newer requests replaced both parts.
 
 Each of these also has a Blueprint callable and non-`Async` form reporting completion through a `FRealtimeMeshManagedCompletionCallback`.
 
 ## Applying data you already have
 
-If you already have a card representation, apply it directly. On `URealtimeMeshSimple`:
+If you already have a card representation, apply it directly. This works on any managed mesh (Simple, Procedural, Dynamic):
 
 ```cpp
 FRealtimeMeshCardRepresentation Cards(CardData);   // from an FCardRepresentationData
@@ -67,7 +71,7 @@ Mesh->SetCardRepresentation(MoveTemp(Cards));
 
 ## The low-level generator: RealtimeMesh::SDF
 
-The `RealtimeMeshSDF` module generates the raw card representation with no dependency on Realtime Mesh. As with the distance field API, the public headers (`RealtimeMeshSDFCards.h` and others) alias a shared core into `RealtimeMesh::SDF`. Always write the `RealtimeMesh::SDF::` spelling.
+The `RealtimeMeshSDF` module generates the raw card representation with no dependency on Realtime Mesh, in the `RealtimeMesh::SDF` namespace (header `RealtimeMeshSDFCards.h`).
 
 ```cpp
 #include "RealtimeMeshSDFCards.h"
@@ -108,14 +112,8 @@ The result is a `FSdfCardRepresentation`. Check `IsValid()`, then `ToMeshCardsBu
 
 > Note: the GPU and resident-buffer paths always derive cards from the distance field on the GPU, so `Source` and the ray cast sampling parameters are ignored there.
 
-## Removed API
-
-The old `URealtimeMeshCardRepresentationGenerator` (`RealtimeMeshCardRepresentationGenerator.h`) has been removed. Use `URealtimeMeshSDFLibrary`, or `RealtimeMesh::SDF::GenerateCardRepresentationCPU`.
-
-Output is equivalent to the old generator but not bit-for-bit identical. The new core builds its own BVH and derives bounds from the mesh.
-
 ## Examples
 
 - **`ARealtimeMeshExample_Simple_LumenSupport`** is the one to start with. It generates a distance field *and* a card representation and applies both through `URealtimeMeshSDFLibrary`, so Lumen lights the mesh correctly. If your goal is a dynamic mesh that looks right under Lumen GI, read this one.
-- **`ARealtimeMeshExample_Simple_CardProfile`** (`Source/RealtimeMeshExamples/Private/Simple/`) profiles card generation, comparing the `RayCast` and `DistanceField` sources and the CPU and GPU paths.
+- **`ARealtimeMeshExample_Simple_CardProfile`** (`Source/RealtimeMeshProExamples/Private/Simple/`) profiles card generation, comparing the `RayCast` and `DistanceField` sources and the CPU and GPU paths.
 - **`ARealtimeMeshExample_Simple_DistanceField`** also exercises the full Lumen path. With cards and resident buffers enabled it calls `GenerateAndApplyLumenFromResidentAsync`.

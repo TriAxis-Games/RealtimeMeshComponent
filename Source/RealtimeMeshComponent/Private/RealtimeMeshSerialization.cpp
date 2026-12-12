@@ -9,15 +9,13 @@
 #include "Core/RealtimeMeshSectionConfig.h"
 #include "Core/RealtimeMeshBufferSetConfig.h"
 #include "Interfaces/Interface_CollisionDataProvider.h"
+#include "RealtimeMeshSerializationGuards.h"
 
 #include <cstddef>
 
-// PT-5 / GUARD-001 (ND-3): characterization asserts pinning struct layouts the explicit
-// field-by-field serializers below depend on. (These once also guarded the NoExport UHT mirrors,
-// since retired — the structs are now reflected directly at their native declarations.) If one of
-// these fires, a field was added/moved: update the corresponding operator<< and bump the version.
+// Pin the struct layouts the field-by-field serializers below depend on. If one fires, update the
+// matching operator<< and bump the version.
 
-// FRealtimeMeshSectionConfig: int32 MaterialSlot + 4 contiguous bools (mirror UPROPERTY order).
 static_assert(sizeof(FRealtimeMeshSectionConfig) == 8, "FRealtimeMeshSectionConfig layout changed; update its serializer and bump the version");
 static_assert(offsetof(FRealtimeMeshSectionConfig, MaterialSlot) == 0, "FRealtimeMeshSectionConfig::MaterialSlot moved; update its serializer");
 static_assert(offsetof(FRealtimeMeshSectionConfig, bIsVisible) == 4, "FRealtimeMeshSectionConfig::bIsVisible moved; update its serializer");
@@ -25,13 +23,13 @@ static_assert(offsetof(FRealtimeMeshSectionConfig, bCastsShadow) == 5, "FRealtim
 static_assert(offsetof(FRealtimeMeshSectionConfig, bIsMainPassRenderable) == 6, "FRealtimeMeshSectionConfig::bIsMainPassRenderable moved; update its serializer");
 static_assert(offsetof(FRealtimeMeshSectionConfig, bForceOpaque) == 7, "FRealtimeMeshSectionConfig::bForceOpaque moved; update its serializer");
 
-// FRealtimeMeshBufferSetConfig: uint8 DrawType + bool bComputeWritable (mirror UPROPERTY order).
-static_assert(sizeof(FRealtimeMeshBufferSetConfig) == 2, "FRealtimeMeshBufferSetConfig layout changed; update its serializer and bump the version");
+static_assert(sizeof(FRealtimeMeshBufferSetConfig) == 4, "FRealtimeMeshBufferSetConfig layout changed; update its serializer and bump the version");
 static_assert(offsetof(FRealtimeMeshBufferSetConfig, DrawType) == 0, "FRealtimeMeshBufferSetConfig::DrawType moved; update its serializer");
 static_assert(offsetof(FRealtimeMeshBufferSetConfig, bComputeWritable) == 1, "FRealtimeMeshBufferSetConfig::bComputeWritable moved; update its serializer");
+static_assert(offsetof(FRealtimeMeshBufferSetConfig, bGenerateRayTracingGeometry) == 2, "FRealtimeMeshBufferSetConfig::bGenerateRayTracingGeometry moved; update its serializer");
+static_assert(offsetof(FRealtimeMeshBufferSetConfig, bCPUWritable) == 3, "FRealtimeMeshBufferSetConfig::bCPUWritable moved; update its serializer");
 
-// FRealtimeMeshComplexGeometry: exactly one member, FSimpleShapeSet<FRealtimeMeshCollisionMesh> Meshes
-// (Meshes is private, so pin via size equality rather than offsetof — proves the single-member layout).
+// Meshes is private, so pin the single-member layout by size rather than offsetof.
 static_assert(sizeof(FRealtimeMeshComplexGeometry) == sizeof(FSimpleShapeSet<FRealtimeMeshCollisionMesh>),
 	"FRealtimeMeshComplexGeometry is no longer exactly one FSimpleShapeSet<FRealtimeMeshCollisionMesh>; update its serializer");
 
@@ -52,17 +50,11 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshLODKey& Key)
 
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferSetKey& Key)
 {
-	// Serialization format history (mirrors the FRealtimeMeshSectionKey history):
-	//  - Pre-DataRestructure: uint8 LODIndex + uint8 GroupIndex. SlotIndex is derived
-	//    from the synthesized legacy group name's CRC32.
-	//  - DataRestructure .. SerializeSectionGroupKeySlotIndex: LODIndex + GroupName only.
-	//    SlotIndex was derived from FCrc::StrCrc32(GroupName). Group-key identity is
-	//    (LODIndex, SlotIndex), so distinct groups sharing a name (e.g. every procedural
-	//    group is named "PMC") collapsed to one identical key across save/load — silent
-	//    data loss.
-	//  - SerializeSectionGroupKeySlotIndex and later: LODIndex + GroupName + SlotIndex
-	//    written directly, so the SlotIndex round-trips faithfully and distinct groups
-	//    keep distinct keys.
+	// Formats:
+	//  - Pre-DataRestructure: uint8 LODIndex + uint8 GroupIndex; SlotIndex derived from the legacy name's CRC.
+	//  - Before SerializeSectionGroupKeySlotIndex: LODIndex + GroupName; SlotIndex derived from the name's CRC
+	//    (groups sharing a name, like "PMC", collapse to one key in these assets).
+	//  - Current: LODIndex + GroupName + SlotIndex.
 	const bool bHasDirectSlotIndex =
 		Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::SerializeSectionGroupKeySlotIndex;
 
@@ -92,23 +84,18 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferSetKey& Key)
 		const FString NameString = Key.SlotName.ToString();
 		Key.SlotIndex = static_cast<int32>(FCrc::StrCrc32(*NameString));
 	}
-	// else: SlotIndex was read directly above.
 
 	return Ar;
 }
 
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshSectionKey& Key)
 {
-	// Serialization format history:
-	//  - Pre-DataRestructure: uint8 LODIndex + uint8 GroupIndex + uint16 SectionIndex.
-	//    BufferSetSlotIndex is derived from the synthesized legacy group name's CRC32.
-	//  - DataRestructure .. SerializeSectionKeyBufferSlotAndStreamType: LODIndex +
-	//    GroupName + SectionName. Historically the GroupName was written as NAME_None
-	//    on save (a bug), so BufferSetSlotIndex loaded as INDEX_NONE for these assets.
-	//    We still read the (legacy) group name and derive BufferSetSlotIndex from it so
-	//    any archive that happened to store a real name keeps working.
-	//  - SerializeSectionKeyBufferSlotAndStreamType and later: LODIndex + SectionName +
-	//    BufferSetSlotIndex written directly, so it round-trips faithfully.
+	// Formats:
+	//  - Pre-DataRestructure: uint8 LODIndex + uint8 GroupIndex + uint16 SectionIndex; BufferSetSlotIndex
+	//    derived from the legacy group name's CRC.
+	//  - Before SerializeSectionKeyBufferSlotAndStreamType: LODIndex + GroupName + SectionName. GroupName was
+	//    usually saved as NAME_None (giving INDEX_NONE), but a real stored name is still honored.
+	//  - Current: LODIndex + SectionName + BufferSetSlotIndex.
 	const bool bHasDirectBufferSlot =
 		Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::SerializeSectionKeyBufferSlotAndStreamType;
 
@@ -150,7 +137,6 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshSectionKey& Key)
 				? static_cast<int32>(FCrc::StrCrc32(*GroupNameString))
 				: INDEX_NONE;
 		}
-		// else: BufferSetSlotIndex was read directly above.
 	}
 
 	return Ar;
@@ -182,6 +168,22 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferSetConfig& Config)
 	if (Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::SectionGroupComputeWritable)
 	{
 		Ar << Config.bComputeWritable;
+	}
+	if (Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::BufferSetRayTracingOptOut)
+	{
+		Ar << Config.bGenerateRayTracingGeometry;
+	}
+	else if (Ar.IsLoading())
+	{
+		Config.bGenerateRayTracingGeometry = true;
+	}
+	if (Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::BufferSetCPUWritable)
+	{
+		Ar << Config.bCPUWritable;
+	}
+	else if (Ar.IsLoading())
+	{
+		Config.bCPUWritable = false;
 	}
 	return Ar;
 }
@@ -261,18 +263,27 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshCollisionTaperedCapsule& Shape)
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshCollisionConvex& Shape)
 {
 	Ar << static_cast<FRealtimeMeshCollisionShape&>(Shape);
-	Ar << Shape.Vertices;
+	RealtimeMesh::SerializationGuards::SerializeArrayChecked(Ar, Shape.Vertices, 12);
 	Ar << Shape.BoundingBox;
+	if (Ar.IsLoading())
+	{
+		// Older saves carry an uninitialized box; derive it from the vertices instead.
+		Shape.OnVerticesChanged();
+	}
 	return Ar;
 }
 
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshSimpleGeometry& SimpleGeometry)
 {
-	Ar << SimpleGeometry.Spheres.Shapes;
-	Ar << SimpleGeometry.Boxes.Shapes;
-	Ar << SimpleGeometry.Capsules.Shapes;
-	Ar << SimpleGeometry.TaperedCapsules.Shapes;
-	Ar << SimpleGeometry.ConvexHulls.Shapes;
+	// Smallest wire size of each shape: a 4 byte name, center and rotation as floats, a 4 byte bool,
+	// then the shape's own fields (a convex adds its vertex count and bounding box).
+	using RealtimeMesh::SerializationGuards::SerializeArrayChecked;
+	constexpr int32 ShapeBytes = 4 + 12 + 12 + 4;
+	SerializeArrayChecked(Ar, SimpleGeometry.Spheres.Shapes, ShapeBytes + 4);
+	SerializeArrayChecked(Ar, SimpleGeometry.Boxes.Shapes, ShapeBytes + 12);
+	SerializeArrayChecked(Ar, SimpleGeometry.Capsules.Shapes, ShapeBytes + 8);
+	SerializeArrayChecked(Ar, SimpleGeometry.TaperedCapsules.Shapes, ShapeBytes + 12);
+	SerializeArrayChecked(Ar, SimpleGeometry.ConvexHulls.Shapes, ShapeBytes + 4 + 25);
 
 	if (Ar.IsLoading())
 	{
@@ -287,7 +298,7 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshSimpleGeometry& SimpleGeometry)
 }
 
 
-// This is added in 5.4 but only for editor use, so we add it any other time.
+// The engine only provides this with editor-only data.
 #if !WITH_EDITORONLY_DATA
 static FArchive& operator<<(FArchive& Ar, FTriIndices& Indices)
 {
@@ -335,20 +346,20 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshCollisionMesh& MeshData)
 		Ar << MeshData.TexCoords;
 		Ar << MeshData.bFlipNormals;
 	}
+
+	if (Ar.CustomVer(RealtimeMesh::FRealtimeMeshVersion::GUID) >= RealtimeMesh::FRealtimeMeshVersion::SerializeCollisionMeshName)
+	{
+		Ar << MeshData.Name;
+	}
 	
 	return Ar;
 }
 
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshComplexGeometry& ComplexGeometry)
 {
-	// DUP-002: ComplexGeometry now stores its meshes in an FSimpleShapeSet<FRealtimeMeshCollisionMesh>.
-	// The bytes on the wire are unchanged: `Meshes.Shapes` is the same TSparseArray<FRealtimeMeshCollisionMesh>
-	// that was serialized directly before the convergence. On load, RebuildNameMap() runs the identical
-	// Empty()+iterate+AddToNameMap loop this function used to inline (mesh Name is not serialized, so every
-	// loaded mesh is NAME_None and the map rebuilds empty).
+	// Saves older than SerializeCollisionMeshName load with unnamed meshes.
 	Ar << ComplexGeometry.Meshes.Shapes;
 
-	// Rebuild name maps on load
 	if (Ar.IsLoading())
 	{
 		ComplexGeometry.Meshes.RebuildNameMap();
@@ -370,16 +381,18 @@ namespace RealtimeMesh
 {
 	FArchive& operator<<(FArchive& Ar, FRealtimeMeshStream& Stream)
 	{
+		// Loading into a linked stream works like assigning to it: the stream loads on its own, then
+		// rejoins its linkage, which converts its default row to the loaded layout and fits the
+		// loaded rows to the linkage's row count.
+		FRealtimeMeshStreamLinkage* const KeptLinkage = Ar.IsLoading() ? Stream.DetachForAssign() : nullptr;
+
 		if (Ar.CustomVer(FRealtimeMeshVersion::GUID) >= FRealtimeMeshVersion::StreamsNowHoldEntireKey)
 		{
 			Ar << Stream.StreamKey;
 		}
 		else
 		{
-			// ND-8: The pre-StreamsNowHoldEntireKey key format is load-only. Saves always occur at the
-			// latest version, so an old-version save is impossible; the checkf documents that and keeps
-			// the old write-broken save path (which serialized a default-constructed StreamName and
-			// clobbered Stream.StreamKey) from ever executing.
+			// Legacy key format is load-only; saves always use the latest version.
 			checkf(Ar.IsLoading(), TEXT("Cannot save FRealtimeMeshStream at a pre-StreamsNowHoldEntireKey version"));
 
 			FName StreamName;
@@ -411,27 +424,35 @@ namespace RealtimeMesh
 
 		if (SerializedNum > 0)
 		{
-			Stream.ArrayNum = 0;
+			const int64 TotalBytes = static_cast<int64>(SerializedNum) * Stream.GetStride();
 
-			// Serialize simple bytes which require no construction or destruction.
-			if (SerializedNum && Ar.IsLoading())
+			// In an untrusted load, a count the input can't hold is refused before allocating for it.
 			{
-				Stream.ResizeAllocation(SerializedNum);
+				const int64 Remaining = SerializationGuards::UntrustedRemainingBytes(Ar);
+				if (Remaining != INDEX_NONE && TotalBytes > Remaining)
+				{
+					Ar.SetError();
+					Stream.Empty();
+					return Ar;
+				}
 			}
 
-			// A raw byte copy is correct for a same-endian archive (the only kind any shipping
-			// UE platform produces). For a byte-swapping archive (cross-endian cooked data),
-			// each primitive datum must be reversed so typed values survive the round trip:
-			// on load, swap after reading; on save, swap to foreign endianness, write, then
-			// swap back so the live in-memory stream isn't left corrupted.
-			const int64 TotalBytes = static_cast<int64>(SerializedNum) * Stream.GetStride();
+			Stream.ArrayNum = 0;
+
+			if (SerializedNum && Ar.IsLoading())
+			{
+				// Always reallocate: the allocation was sized for the stride before the layout loaded.
+				Stream.Allocator.ResizeAllocation(0, SerializedNum, Stream.Stride, Stream.Alignment);
+				Stream.ArrayMax = SerializedNum;
+			}
+
+			// Byte-swapping archives need each datum reversed. On save, swap, write, then swap back
+			// so the live stream isn't left corrupted.
 
 			if (Ar.IsByteSwapping() && TotalBytes > 0)
 			{
-				const FRealtimeMeshElementType ElementType = Stream.GetLayout().GetElementType();
-				const FRealtimeMeshElementTypeDetails Details = FRealtimeMeshBufferLayoutUtilities::GetElementTypeDetails(ElementType);
-				const int32 NumDatums = ElementType.GetNumDatums();
-				const int32 DatumSize = NumDatums > 0 ? (Details.GetStride() / NumDatums) : 0;
+				// RGB10A2 is one packed 32-bit datum, so it swaps as a whole.
+				const int32 DatumSize = FRealtimeMeshBufferLayoutUtilities::GetRealtimeMeshDatumTypeSize(Stream.GetLayout().GetElementType().GetDatumType());
 
 				auto SwapDatumsInPlace = [DatumSize, TotalBytes](uint8* Bytes)
 				{
@@ -467,16 +488,13 @@ namespace RealtimeMesh
 			}
 
 			Stream.ArrayNum = SerializedNum;
-
-			if (Ar.IsLoading())
-			{					
-				Stream.BroadcastNumChanged();
-			}
 		}
 		else if (Ar.IsLoading())
 		{
 			Stream.Empty();
 		}
+
+		Stream.ReattachAfterAssign(KeptLinkage);
 		return Ar;
 	}
 
@@ -494,6 +512,10 @@ namespace RealtimeMesh
 				Ar << StreamKey;
 				FRealtimeMeshStream Stream;
 				Ar << Stream;
+				if (Ar.IsError())
+				{
+					break;
+				}
 				Stream.SetStreamKey(StreamKey);
 					
 				StreamSet.AddStream(MoveTemp(Stream));
@@ -522,7 +544,6 @@ namespace RealtimeMesh
 
 		if (Ar.CustomVer(FRealtimeMeshVersion::GUID) < FRealtimeMeshVersion::ImprovingDataTypes)
 		{
-			// TODO: Remove these
 			bool bTempNormalized = false;
 			Ar << bTempNormalized;
 

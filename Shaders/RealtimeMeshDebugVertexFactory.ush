@@ -4,18 +4,14 @@
 #include "/Engine/Private/SceneData.ush"
 #include "/Engine/Private/LocalVertexFactoryCommon.ush"
 
-// Use the same uniform buffer approach as LocalVertexFactory
-// The uniform buffer will be automatically bound and contains the SRVs
-
-// Define vertex offset constant like LocalVertexFactory
+// Matches LocalVertexFactory's VertexFetch_Parameters layout
 #define VF_VertexOffset 0
 
-// Hard-coded debug colors
 #define DEBUG_NORMAL_COLOR float3(0, 0, 1)    // Blue
 #define DEBUG_TANGENT_COLOR float3(1, 0, 0)   // Red  
 #define DEBUG_BINORMAL_COLOR float3(0, 1, 0)  // Green
 
-// These will be defined by the vertex factory based on console variables
+// Defaults; the vertex factory sets these from console variables
 #ifndef SHOW_NORMALS
 	#define SHOW_NORMALS 0
 #endif
@@ -31,11 +27,6 @@
 
 struct FVertexFactoryInput
 {
-	//float4 Position : ATTRIBUTE0;
-	//float4 TangentX : ATTRIBUTE1;
-	//float4 TangentZ : ATTRIBUTE2;
-	//float4 Color : ATTRIBUTE3;
-	
 	uint VertexId : SV_VertexID;
 	
 	VF_GPUSCENE_DECLARE_INPUT_BLOCK(13)
@@ -77,24 +68,21 @@ struct FVertexFactoryIntermediates
 #endif
 };
 
-// Use the struct from LocalVertexFactoryCommon.ush instead of redefining
+// FVertexFactoryInterpolantsVSToPS comes from LocalVertexFactoryCommon.ush
 
 FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
 {
 	FVertexFactoryIntermediates Intermediates = (FVertexFactoryIntermediates)0;
 	
-	// Decode debug parameters from uniform buffer
 	uint DebugModeBitmask = LocalVF.VertexFetch_Parameters[1];
 	float DebugLineLength = asfloat(LocalVF.VertexFetch_Parameters[2]);
 	uint NumActiveChannels = LocalVF.VertexFetch_Parameters[3];
 	
-	// Calculate which vertex and which debug channel we're rendering
-	// LinearIndex: [0,1,2,3,4,5...] where each pair is a line
+	// Two vertices per line; NumActiveChannels lines per mesh vertex
 	uint LinearIndex = Input.VertexId;
 	uint LineIndex = LinearIndex / 2; // Which line (0,0,1,1,2,2...)  
 	bool bIsEndVertex = (LinearIndex % 2) == 1; // Start or end vertex of the line
 	
-	// Decode which vertex and which channel from the line index
 	uint VertexIndex = LineIndex / NumActiveChannels; // Which actual vertex
 	uint ChannelIndex = LineIndex % NumActiveChannels; // Which debug channel for this vertex
 	
@@ -106,22 +94,18 @@ FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput In
 
 	if (bIsEndVertex)
 	{
-		// Fetch packed tangents for this vertex
 		uint TangentVertexId = VertexIndex;
 		half3 TangentInputX = LocalVF.VertexFetch_PackedTangentsBuffer[2 * (LocalVF.VertexFetch_Parameters[VF_VertexOffset] + TangentVertexId) + 0].xyz;
 		half4 TangentInputZ = LocalVF.VertexFetch_PackedTangentsBuffer[2 * (LocalVF.VertexFetch_Parameters[VF_VertexOffset] + TangentVertexId) + 1].xyzw;
 		
-		// Apply tangent bias
 		half3 TangentX = TangentBias(TangentInputX);
 		half4 TangentZ = TangentBias(TangentInputZ);
 		half3 TangentY = cross(TangentZ.xyz, TangentX.xyz) * TangentZ.w;
 		
-		// Map channel index to actual debug mode based on bitmask
-		// We need to determine which active channel this ChannelIndex refers to
+		// ChannelIndex counts only enabled channels, in order: normals, tangents, binormals
 		float3 DebugVector = float3(0, 0, 1); // Default fallback
 		uint CurrentChannel = 0;
 		
-		// Check each bit and assign channels in order: normals, tangents, binormals
 		if ((DebugModeBitmask & 1) && CurrentChannel == ChannelIndex) // Normals
 		{
 			DebugVector = TangentZ.xyz;
@@ -142,16 +126,14 @@ FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput In
 		Intermediates.Position += DebugVector * DebugLineLength;
 	}
 	
-	// For debug lines, we don't need proper tangents - just set defaults
+	// Debug lines don't need a real tangent basis
 	Intermediates.TangentX = float3(1, 0, 0);
 	Intermediates.TangentY = float3(0, 1, 0);
 	Intermediates.TangentZ = float3(0, 0, 1);
 	
-	// Set color based on which debug channel this line represents
 	float3 DebugColor = DEBUG_NORMAL_COLOR; // Default: blue
 	uint CurrentChannel = 0;
 	
-	// Check each bit and assign colors in order: normals, tangents, binormals
 	if ((DebugModeBitmask & 1) && CurrentChannel == ChannelIndex) // Normals
 	{
 		DebugColor = DEBUG_NORMAL_COLOR; // Blue
@@ -182,8 +164,6 @@ FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput In
 
 float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
 {
-	// The position calculation is already done in GetVertexFactoryIntermediates
-	// Just transform to world space
 	return TransformLocalToTranslatedWorld(Intermediates.Position, Intermediates.SceneData.InstanceData.LocalToWorld);
 }
 
@@ -195,7 +175,7 @@ float4 VertexFactoryGetRasterizedWorldPosition(FVertexFactoryInput Input, FVerte
 // Position-only vertex factory functions for depth/shadow passes
 float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
 {
-	// For position-only passes, just return the vertex position without line generation
+	// No line expansion for position-only passes
 	FSceneDataIntermediates SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
 	return TransformLocalToTranslatedWorld(Input.Position.xyz, SceneData.InstanceData.LocalToWorld);
 }
@@ -214,7 +194,6 @@ float4 VertexFactoryGetWorldPosition(FPositionAndNormalOnlyVertexFactoryInput In
 
 float3 VertexFactoryGetWorldNormal(FPositionAndNormalOnlyVertexFactoryInput Input)
 {
-	// For debug lines, just return a default normal
 	return float3(0, 0, 1);
 }
 
@@ -247,7 +226,6 @@ FVertexFactoryInterpolantsVSToPS VertexFactoryGetInterpolantsVSToPS(FVertexFacto
 	FVertexFactoryInterpolantsVSToPS Interpolants = (FVertexFactoryInterpolantsVSToPS)0;
 	
 #if INTERPOLATE_VERTEX_COLOR
-	// Use the color computed in GetVertexFactoryIntermediates
 	Interpolants.Color = Intermediates.Color;
 #endif
 
@@ -298,7 +276,6 @@ uint VertexFactoryGetPrimitiveId(FVertexFactoryInterpolantsVSToPS Interpolants)
 	return 0; // Debug rendering doesn't need primitive ID
 }
 
-// Define that we've implemented the scene data function
 #define VF_IMPLEMENTED_GET_SCENE_DATA_INTERMEDIATES 1
 
 FSceneDataIntermediates GetSceneDataIntermediates(FVertexFactoryIntermediates Intermediates)

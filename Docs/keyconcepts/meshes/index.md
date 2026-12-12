@@ -25,16 +25,9 @@ The picture below shows two triangles sharing an edge. That takes 6 entries in t
 
 The order you list a triangle's three indices in matters, because of an optimisation called backface culling. The renderer skips triangles that face away from the camera, and it works out which way a triangle faces from the order of its points.
 
-Unreal uses counter-clockwise culling. If a triangle's points read clockwise on screen, it will not be drawn.
+In RMC, a triangle whose points read counter-clockwise on screen faces the camera. If they read clockwise, it faces away and is not drawn.
 
 So: **index your vertices counter-clockwise** as seen from the side you want to be visible. If a mesh comes out invisible when you know the geometry is right, this is almost always why.
-
-## Doing more with index buffers
-
-Once you are comfortable with the basics, index buffers combined with RMC's buffer sets and sections let you do some useful tricks:
-
-* Keep one detailed index buffer for the visible mesh and a simpler one for shadows. Shadows only care about position, so you can weld far more vertices together. RMC exposes this directly as the `DepthOnlyTriangles` stream.
-* Build several different index buffers over the same vertices and switch between which one renders.
 
 ## Poly groups
 
@@ -42,7 +35,7 @@ Poly groups let you split one mesh into pieces that render separately, usually s
 
 You add an extra index stream with one entry per triangle, holding that triangle's group number. RMC then turns each group into its own section automatically, so a single set of buffers can render as a car body, its windows, and its tyres, each with a different material.
 
-One requirement: RMC assumes the triangles of a group are all next to each other in the buffer. If you build them in a random order, there are utilities to sort them afterwards.
+RMC assumes the triangles of a group are contiguous in the buffer. If a group's triangles are split into several runs, only the first run draws, and a warning is logged. If you build them out of order, sort them with `RealtimeMeshAlgo::OrganizeTrianglesByPolyGroup` (`Mesh/RealtimeMeshPolyGroupUtils.h`).
 
 `ARealtimeMeshExample_Simple_HelloTriangle` (`Source/RealtimeMeshExamples/Private/Simple/RealtimeMeshExample_Simple_HelloTriangle.cpp`) shows this in miniature, tagging a triangle and its reversed copy into two different groups.
 

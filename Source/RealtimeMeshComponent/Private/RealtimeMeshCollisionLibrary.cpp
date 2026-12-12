@@ -4,9 +4,16 @@
 #include "RealtimeMeshCollisionLibrary.h"
 
 #include "RealtimeMeshComponent.h"
+#include "RealtimeMeshComponentModule.h"
 #include "Core/RealtimeMeshBuilder.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+#include "Physics/PhysicsInterfaceCore.h"
+#include "Chaos/ImplicitObjectScaled.h"
+#include "Chaos/ImplicitObjectTransformed.h"
+#include "RealtimeMeshUpdateDiagnostics.h"
+#include "Algo/BinarySearch.h"
+#include "Algo/Unique.h"
 
 
 bool URealtimeMeshCollisionTools::FindCollisionUVRealtimeMesh(const FHitResult& Hit, int32 UVChannel, FVector2D& UV)
@@ -19,10 +26,32 @@ bool URealtimeMeshCollisionTools::FindCollisionUVRealtimeMesh(const FHitResult& 
 		{
 			const UBodySetup* BodySetup = HitComp->GetBodySetup();
 			const URealtimeMesh* RealtimeMesh = HitComp->GetRealtimeMesh();
-			if (BodySetup && RealtimeMesh)
+			const FBodyInstance* BodyInstance = HitComp->GetBodyInstance();
+			if (BodySetup && RealtimeMesh && BodyInstance)
 			{
+				// The hit's ElementIndex is the shape's index in the physics body, which holds simple shapes before the
+				// triangle meshes, and the shapes of welded bodies too: find which of this body setup's meshes it is.
+				int32 TriangleMeshIndex = INDEX_NONE;
+				FPhysicsInterface::ExecuteRead(BodyInstance->GetActorReferenceWithWelding(), [&](const FPhysicsActorHandle& Actor)
+				{
+					TArray<FPhysicsShapeHandle> Shapes;
+					FPhysicsInterface::GetAllShapes_AssumedLocked(Actor, Shapes);
+					if (Shapes.IsValidIndex(Hit.ElementIndex))
+					{
+						const Chaos::FImplicitObject* Geometry = &Shapes[Hit.ElementIndex].GetGeometry();
+						if (const Chaos::TImplicitObjectTransformed<Chaos::FReal, 3>* Transformed = Geometry->template GetObject<Chaos::TImplicitObjectTransformed<Chaos::FReal, 3>>())
+						{
+							Geometry = Transformed->GetTransformedObject();
+						}
+						Chaos::FVec3 Scale;
+						Chaos::FReal Margin;
+						const Chaos::FTriangleMeshImplicitObject* TriangleMesh = Geometry ? Chaos::UnwrapImplicit<Chaos::FTriangleMeshImplicitObject>(*Geometry, Scale, Margin) : nullptr;
+						TriangleMeshIndex = TriangleMesh ? BodySetup->TriMeshGeometries.IndexOfByPredicate([TriangleMesh](const Chaos::FTriangleMeshImplicitObjectPtr& Mesh) { return Mesh.GetReference() == TriangleMesh; }) : INDEX_NONE;
+					}
+				});
+
 				const FVector LocalHitPos = HitComp->GetComponentToWorld().InverseTransformPosition(Hit.Location);
-				bSuccess = RealtimeMesh->CalcTexCoordAtLocation(LocalHitPos, Hit.ElementIndex, Hit.FaceIndex, UVChannel, UV);
+				bSuccess = TriangleMeshIndex != INDEX_NONE && RealtimeMesh->CalcTexCoordAtLocationOnTriangleMesh(LocalHitPos, TriangleMeshIndex, Hit.FaceIndex, UVChannel, UV);
 			}
 		}
 	}
@@ -32,45 +61,50 @@ bool URealtimeMeshCollisionTools::FindCollisionUVRealtimeMesh(const FHitResult& 
 
 void URealtimeMeshCollisionTools::CookConvexHull(FRealtimeMeshCollisionConvex& ConvexHull)
 {
-	if (ConvexHull.HasCookedMesh())
+	if (!ConvexHull.NeedsCook())
 	{
 		return;
 	}
-	
-	using namespace Chaos;
-	auto BuildConvexFromVerts = [&ConvexHull](const bool bMirrored)
+
+	// Chaos never applies a convex element's transform, so bake it into the hull as UBodySetup's own cook does.
+	FTransform ElementTransform(ConvexHull.Rotation.Quaternion(), ConvexHull.Center);
+	if (!ElementTransform.IsValid())
 	{
-		const int32 NumHullVerts = ConvexHull.Vertices.Num();
-		if(NumHullVerts == 0)
-		{
-			return Chaos::FConvexPtr(nullptr);
-		}
+		UE_LOG(LogRealtimeMesh, Warning, TEXT("Convex hull '%s' has an invalid Center/Rotation; cooking it untransformed."), *ConvexHull.Name.ToString());
+		ElementTransform = FTransform::Identity;
+	}
 
-		// Calculate the margin to apply to the convex - it depends on overall dimensions
-		FAABB3 Bounds = FAABB3::EmptyAABB();
-		for(int32 VertIndex = 0; VertIndex < NumHullVerts; ++VertIndex)
+	Chaos::FConvexPtr CookedHull;
+	const int32 NumHullVerts = ConvexHull.Vertices.Num();
+	if (NumHullVerts > 0)
+	{
+		TArray<Chaos::FConvex::FVec3Type> ConvexVertices;
+		ConvexVertices.SetNumUninitialized(NumHullVerts);
+		for (int32 VertIndex = 0; VertIndex < NumHullVerts; ++VertIndex)
 		{
-			const FVector& HullVert = ConvexHull.Vertices[VertIndex];
-			Bounds.GrowToInclude(HullVert);
-		}
-
-		// Create the corner vertices for the convex
-		TArray<FConvex::FVec3Type> ConvexVertices;
-		ConvexVertices.SetNumZeroed(NumHullVerts);
-
-		for(int32 VertIndex = 0; VertIndex < NumHullVerts; ++VertIndex)
-		{
-			const FVector& HullVert = ConvexHull.Vertices[VertIndex];
-			ConvexVertices[VertIndex] = FConvex::FVec3Type(bMirrored ? -HullVert.X : HullVert.X, HullVert.Y, HullVert.Z);
+			ConvexVertices[VertIndex] = Chaos::FConvex::FVec3Type(ElementTransform.TransformPosition(ConvexHull.Vertices[VertIndex]));
 		}
 
 		// Margin is always zero on convex shapes - they are intended to be instanced
-		
-		return Chaos::FConvexPtr(new FConvex(ConvexVertices, 0.0f));
-	};
+		CookedHull = Chaos::FConvexPtr(new Chaos::FConvex(ConvexVertices, 0.0f));
+	}
 
-	auto NonMirrored = BuildConvexFromVerts(false);
-	ConvexHull.Cooked = MakeShared<FRealtimeMeshCookedConvexMeshData>(NonMirrored);
+	ConvexHull.Cooked = MakeShared<FRealtimeMeshCookedConvexMeshData>(CookedHull, ConvexHull.Center, ConvexHull.Rotation);
+}
+
+void URealtimeMeshCollisionTools::ShareCookedMesh(const FRealtimeMeshCollisionMesh& Source, const FRealtimeMeshCollisionMesh& Target)
+{
+	Target.Cooked = Source.Cooked;
+}
+
+void URealtimeMeshCollisionTools::ShareCookedMesh(const FRealtimeMeshCollisionConvex& Source, const FRealtimeMeshCollisionConvex& Target)
+{
+	Target.Cooked = Source.Cooked;
+}
+
+void URealtimeMeshCollisionTools::SetCookedMesh(const FRealtimeMeshCollisionMesh& CollisionMesh, const TSharedPtr<FRealtimeMeshCookedTriMeshData>& Cooked)
+{
+	CollisionMesh.Cooked = Cooked;
 }
 
 void URealtimeMeshCollisionTools::CookComplexMesh(FRealtimeMeshCollisionMesh& CollisionMesh)
@@ -81,22 +115,21 @@ void URealtimeMeshCollisionTools::CookComplexMesh(FRealtimeMeshCollisionMesh& Co
 		return;
 	}
 
+	RealtimeMesh::Diagnostics::CountCollisionEvent(RealtimeMesh::Diagnostics::ECollisionEvent::TriangleMeshCooked);
+
 	TArray<FVector3f> FinalVerts = CollisionMesh.Vertices;
 
-	// Push indices into one flat array
 	TArray<int32> FinalIndices;
 	FinalIndices.Reserve(CollisionMesh.Triangles.Num() * 3);
 	for(const RealtimeMesh::TIndex3<int32>& Tri : CollisionMesh.Triangles)
 	{
-		// NOTE: This is where the Winding order of the triangles are changed to be consistent throughout the rest of the physics engine
-		// After this point we should have clockwise (CW) winding in left handed (LH) coordinates (or equivalently CCW in RH)
-		// This is the opposite convention followed in most of the unreal engine
+		// Winding is flipped here to the physics convention: CW in left-handed coordinates (CCW in RH),
+		// the opposite of most of the engine.
 		FinalIndices.Add(CollisionMesh.bFlipNormals ? Tri.V1 : Tri.V0);
 		FinalIndices.Add(CollisionMesh.bFlipNormals ? Tri.V0 : Tri.V1);
 		FinalIndices.Add(Tri.V2);
 	}
 
-	// Build particle list #BG Maybe allow TParticles to copy vectors?
 	Chaos::FTriangleMeshImplicitObject::ParticlesType TriMeshParticles;
 	TriMeshParticles.AddParticles(FinalVerts.Num());
 
@@ -109,7 +142,6 @@ void URealtimeMeshCollisionTools::CookComplexMesh(FRealtimeMeshCollisionMesh& Co
 	TArray<int32> OutVertexRemap;
 	TArray<int32> OutFaceRemap;
 
-	// Build chaos triangle list. #BGTODO Just make the clean function take these types instead of double copying
 	auto LambdaHelper = [&CollisionMesh, &FinalVerts, &FinalIndices, &TriMeshParticles, &OutFaceRemap, &OutVertexRemap](auto& Triangles)
 	{
 		const int32 NumTriangles = FinalIndices.Num() / 3;
@@ -128,15 +160,12 @@ void URealtimeMeshCollisionTools::CookComplexMesh(FRealtimeMeshCollisionMesh& Co
 		Triangles.Reserve(NumTriangles);
 		for(int32 TriangleIndex = 0; TriangleIndex < NumTriangles; ++TriangleIndex)
 		{
-			// Only add this triangle if it is valid
 			const int32 BaseIndex = TriangleIndex * 3;
 			const bool bIsValidTriangle = Chaos::FConvexBuilder::IsValidTriangle(
 				FinalVerts[FinalIndices[BaseIndex]],
 				FinalVerts[FinalIndices[BaseIndex + 1]],
 				FinalVerts[FinalIndices[BaseIndex + 2]]);
 
-			// TODO: Figure out a proper way to handle this. Could these edges get sewn together? Is this important?
-			//if (ensureMsgf(bIsValidTriangle, TEXT("FChaosDerivedDataCooker::BuildTriangleMeshes(): Trimesh attempted cooked with invalid triangle!")));
 			if(bIsValidTriangle)
 			{
 				Triangles.Add(Chaos::TVector<int32, 3>(FinalIndices[BaseIndex], FinalIndices[BaseIndex + 1], FinalIndices[BaseIndex + 2]));
@@ -167,7 +196,6 @@ void URealtimeMeshCollisionTools::CookComplexMesh(FRealtimeMeshCollisionMesh& Co
 		auto CookedMesh = Chaos::FTriangleMeshImplicitObjectPtr(RawMesh);
 		
 		// Propagate remapped indices from the FTriangleMeshImplicitObject back to the remap array
-		//const auto& TriangleMeshRef = *CookedMesh.GetReference();
 		for (int32 TriangleIndex = 0; TriangleIndex < OutFaceRemap.Num(); TriangleIndex++)
 		{
 			OutFaceRemap[TriangleIndex] = CookedMesh->GetExternalFaceIndexFromInternal(TriangleIndex);
@@ -243,6 +271,12 @@ void URealtimeMeshCollisionTools::CopySimpleGeometryToBodySetup(const FRealtimeM
 
 	for (const auto& Convex : SimpleGeom.ConvexHulls)
 	{
+		if (Convex.GetVertices().Num() == 0)
+		{
+			UE_LOG(LogRealtimeMesh, Warning, TEXT("Skipping convex hull '%s': it has no vertices."), *Convex.Name.ToString());
+			continue;
+		}
+
 		auto& BodyConvex = BodySetup->AggGeom.ConvexElems.AddDefaulted_GetRef();
 		BodyConvex.VertexData = Convex.GetVertices();
 		BodyConvex.SetTransform(FTransform(Convex.Rotation.Quaternion(), Convex.Center));
@@ -278,11 +312,7 @@ void URealtimeMeshCollisionTools::CopyComplexGeometryToBodySetup(const FRealtime
 
 namespace
 {
-	// DUP-003: validation preamble shared verbatim between the ranged and non-ranged
-	// AppendStreamsToCollisionMesh overloads. Finds the position/triangle/texcoord streams and applies the
-	// identical accept/reject/log checks both overloads previously inlined. Returns true (and fills the
-	// out-params) when the stream set is usable; otherwise logs the same warning and returns false. The
-	// observable accept/reject/log behavior of each overload is unchanged.
+	// Finds the position/triangle/texcoord streams. Returns false (with a warning) if the set can't be used for collision.
 	bool ValidateCollisionAppendStreams(const RealtimeMesh::FRealtimeMeshStreamSet& Streams,
 		const RealtimeMesh::FRealtimeMeshStream*& OutPositionStream,
 		const RealtimeMesh::FRealtimeMeshStream*& OutTriangleStream,
@@ -316,15 +346,152 @@ namespace
 	}
 }
 
+namespace
+{
+	// A triangle index stream read as one flat array of indices: three per row and one per row lay
+	// out the same, so only the index width matters.
+	struct FFlatIndexView
+	{
+		const void* Data = nullptr;
+		int64 NumIndices = 0;
+		bool b32Bit = true;
+		// int16 indices are read signed, so a negative one is out of range rather than a large index.
+		bool bSigned16 = false;
+	};
+
+	// Index streams hold 16 or 32-bit indices (FRealtimeMeshStreamSchema). Anything else is converted
+	// into Converted, which then backs the view.
+	bool GetFlatIndices(const RealtimeMesh::FRealtimeMeshStream& Stream, TOptional<RealtimeMesh::FRealtimeMeshStream>& Converted, FFlatIndexView& OutView)
+	{
+		using namespace RealtimeMesh;
+
+		const FRealtimeMeshElementType ElementType = Stream.GetElementType();
+		const RealtimeMesh::FRealtimeMeshStream* Source = &Stream;
+		if (ElementType == GetRealtimeMeshDataElementType<uint16>() || ElementType == GetRealtimeMeshDataElementType<int16>())
+		{
+			OutView.b32Bit = false;
+			OutView.bSigned16 = ElementType == GetRealtimeMeshDataElementType<int16>();
+		}
+		else if (ElementType != GetRealtimeMeshDataElementType<uint32>() && ElementType != GetRealtimeMeshDataElementType<int32>())
+		{
+			Converted.Emplace(Stream);
+			if (!Converted->ConvertTo(FRealtimeMeshBufferLayout(GetRealtimeMeshDataElementType<uint32>(), Stream.GetNumElements())))
+			{
+				UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("Unable to append collision triangles: the triangle stream's indices can't be read as integers."));
+				return false;
+			}
+			Source = &Converted.GetValue();
+		}
+		OutView.Data = Source->GetData();
+		OutView.NumIndices = static_cast<int64>(Source->Num()) * Source->GetNumElements();
+		return true;
+	}
+
+	template <typename IndexType, typename FuncType>
+	void ForEachTriangle(const FFlatIndexView& View, int64 FirstTriangle, int64 NumTriangles, FuncType&& Func)
+	{
+		const IndexType* Indices = static_cast<const IndexType*>(View.Data) + FirstTriangle * 3;
+		for (int64 Triangle = 0; Triangle < NumTriangles; ++Triangle, Indices += 3)
+		{
+			Func(static_cast<uint32>(Indices[0]), static_cast<uint32>(Indices[1]), static_cast<uint32>(Indices[2]));
+		}
+	}
+
+	template <typename FuncType>
+	void ForEachTriangle(const FFlatIndexView& View, int64 FirstTriangle, int64 NumTriangles, FuncType&& Func)
+	{
+		if (View.b32Bit)
+		{
+			ForEachTriangle<uint32>(View, FirstTriangle, NumTriangles, Forward<FuncType>(Func));
+		}
+		else if (View.bSigned16)
+		{
+			ForEachTriangle<int16>(View, FirstTriangle, NumTriangles, Forward<FuncType>(Func));
+		}
+		else
+		{
+			ForEachTriangle<uint16>(View, FirstTriangle, NumTriangles, Forward<FuncType>(Func));
+		}
+	}
+
+	// Reads UV channel Channel of source vertex Vertex.
+	struct FTexCoordReader
+	{
+		const uint8* Data = nullptr;
+		int32 Stride = 0;
+		int32 ChannelOffset = 0;
+		int32 NumRows = 0;
+		bool bHalf = false;
+		TOptional<RealtimeMesh::FRealtimeMeshStream> Converted;
+
+		FTexCoordReader(const RealtimeMesh::FRealtimeMeshStream& Stream, int32 Channel)
+		{
+			using namespace RealtimeMesh;
+			const RealtimeMesh::FRealtimeMeshStream* Source = &Stream;
+			const FRealtimeMeshElementType ElementType = Stream.GetElementType();
+			bHalf = ElementType == GetRealtimeMeshDataElementType<FVector2DHalf>();
+			if (!bHalf && ElementType != GetRealtimeMeshDataElementType<FVector2f>())
+			{
+				Converted.Emplace(Stream);
+				if (!Converted->ConvertTo(FRealtimeMeshBufferLayout(GetRealtimeMeshDataElementType<FVector2f>(), Stream.GetNumElements())))
+				{
+					return;
+				}
+				Source = &Converted.GetValue();
+			}
+			Data = static_cast<const uint8*>(Source->GetData());
+			Stride = Source->GetStride();
+			ChannelOffset = Source->GetElementStride() * Channel;
+			NumRows = Source->Num();
+		}
+
+		FVector2f Read(int32 Vertex) const
+		{
+			if (Vertex >= NumRows || !Data)
+			{
+				return FVector2f::ZeroVector;
+			}
+			const uint8* Row = Data + static_cast<int64>(Vertex) * Stride + ChannelOffset;
+			if (bHalf)
+			{
+				FVector2DHalf Value;
+				FMemory::Memcpy(&Value, Row, sizeof(Value));
+				return FVector2f(Value);
+			}
+			FVector2f Value;
+			FMemory::Memcpy(&Value, Row, sizeof(Value));
+			return Value;
+		}
+	};
+
+	// Sizes every UV channel of CollisionMesh to its vertex count (new entries zero), adding channels up
+	// to the source's count, or one channel when the source has none.
+	void ConformCollisionTexCoords(TArray<TArray<FVector2f>>& TexCoords, int32 NumVertices, const RealtimeMesh::FRealtimeMeshStream* TexCoordsStream)
+	{
+		const int32 NumChannels = FMath::Max3(TexCoords.Num(), TexCoordsStream ? TexCoordsStream->GetNumElements() : 0, 1);
+		TexCoords.SetNum(NumChannels);
+		for (TArray<FVector2f>& Channel : TexCoords)
+		{
+			Channel.SetNumZeroed(NumVertices);
+		}
+	}
+}
+
 bool URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(FRealtimeMeshCollisionMesh& CollisionMesh, const RealtimeMesh::FRealtimeMeshStreamSet& Streams, int32 MaterialIndex)
 {
 	using namespace RealtimeMesh;
 
-	// DUP-003: validation preamble shared with the ranged overload.
 	const FRealtimeMeshStream* PositionStream = nullptr;
 	const FRealtimeMeshStream* TriangleStream = nullptr;
 	const FRealtimeMeshStream* TexCoordsStream = nullptr;
 	if (!ValidateCollisionAppendStreams(Streams, PositionStream, TriangleStream, TexCoordsStream))
+	{
+		return false;
+	}
+
+	TOptional<FRealtimeMeshStream> ConvertedIndices;
+	FFlatIndexView Indices;
+	if (!GetFlatIndices(*TriangleStream, ConvertedIndices, Indices))
 	{
 		return false;
 	}
@@ -333,79 +500,76 @@ bool URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(FRealtimeMeshColl
 	
 	const int32 StartVertexIndex = CollisionMesh.Vertices.Num();
 
-	// Copy in the vertices
 	PositionStream->CopyTo(CollisionMesh.Vertices);
 
 	if (UPhysicsSettings::Get()->bSupportUVFromHitResults)
 	{
+		ConformCollisionTexCoords(CollisionMesh.TexCoords, CollisionMesh.Vertices.Num(), TexCoordsStream);
 		if (TexCoordsStream)
 		{
-			// We use the max number of UV channels across the appended data.
-			// We simply zero-fill the unallocated channel sections.
-			const int32 NumTexCoordStreams = FMath::Max(CollisionMesh.TexCoords.Num(), TexCoordsStream->GetNumElements());		
-			CollisionMesh.TexCoords.SetNum(NumTexCoordStreams);
-			for (int32 Index = 0; Index < NumTexCoordStreams; Index++)
-			{
-				CollisionMesh.TexCoords[Index].SetNumZeroed(CollisionMesh.Vertices.Num());
-			}
-			
+			// Vertices append at StartVertexIndex, so source vertex V is collision vertex StartVertexIndex + V.
+			const int32 NumUVsToCopy = FMath::Min(TexCoordsStream->Num(), PositionStream->Num());
 			for (int32 ChannelIndex = 0; ChannelIndex < TexCoordsStream->GetNumElements(); ChannelIndex++)
 			{
-				TRealtimeMeshStridedStreamBuilder<const FVector2f, void> UVData(*TexCoordsStream, ChannelIndex);
-				auto& CollisionUVChannel = CollisionMesh.TexCoords[ChannelIndex];
-				// Size to cover every appended vertex so all writes are in-bounds and prior UVs are preserved.
-				// Zero-fill so vertices without a corresponding UV get a default (zero) UV. Never shrink below Vertices.Num().
-				CollisionUVChannel.SetNumZeroed(CollisionMesh.Vertices.Num());
-
-				if (UVData.Num() > 0)
+				const FTexCoordReader UVData(*TexCoordsStream, ChannelIndex);
+				TArray<FVector2f>& CollisionUVChannel = CollisionMesh.TexCoords[ChannelIndex];
+				for (int32 Vertex = 0; Vertex < NumUVsToCopy; Vertex++)
 				{
-					// Vertices append at StartVertexIndex, so source UV TexCoordIdx aligns to collision vertex StartVertexIndex + TexCoordIdx.
-					const int32 NumUVsToCopy = FMath::Min(UVData.Num(), PositionStream->Num());
-					for (int32 TexCoordIdx = 0; TexCoordIdx < NumUVsToCopy; TexCoordIdx++)
-					{
-						CollisionUVChannel[StartVertexIndex + TexCoordIdx] = UVData[TexCoordIdx];
-					}
+					CollisionUVChannel[StartVertexIndex + Vertex] = UVData.Read(Vertex);
 				}
 			}
 		}
-		else
-		{
-			// Zero fill data to vertex data length
-
-			if (CollisionMesh.TexCoords.Num() < 1)
-			{
-				CollisionMesh.TexCoords.SetNum(1);
-			}
-			for (int32 Index = 0; Index < CollisionMesh.TexCoords.Num(); Index++)
-			{
-				CollisionMesh.TexCoords[Index].SetNumZeroed(CollisionMesh.Vertices.Num());
-			}
-		}
 	}
 
-	TRealtimeMeshStreamBuilder<const TIndex3<uint32>, void> TrianglesData(*TriangleStream);
-	CollisionMesh.Triangles.Reserve(CollisionMesh.Triangles.Num() + TrianglesData.Num());
-	CollisionMesh.Materials.Reserve(CollisionMesh.Triangles.Num() + TrianglesData.Num());
+	const int64 NumTriangles = Indices.NumIndices / 3;
+	CollisionMesh.Triangles.Reserve(CollisionMesh.Triangles.Num() + static_cast<int32>(NumTriangles));
+	CollisionMesh.Materials.Reserve(CollisionMesh.Triangles.Num() + static_cast<int32>(NumTriangles));
 
-	for (int32 TriIdx = 0; TriIdx < TrianglesData.Num(); TriIdx++)
+	// Materials are per triangle, so pad any existing triangles that have none.
+	CollisionMesh.Materials.SetNumZeroed(CollisionMesh.Triangles.Num());
+
+	const uint32 NumSourceVertices = static_cast<uint32>(PositionStream->Num());
+	int32 NumSkippedTriangles = 0;
+	ForEachTriangle(Indices, 0, NumTriangles, [&](uint32 V0, uint32 V1, uint32 V2)
 	{
-		TIndex3<int32>& Tri = CollisionMesh.Triangles.AddDefaulted_GetRef();
-		Tri.V0 = TrianglesData[TriIdx].GetElement(0).GetValue() + StartVertexIndex;
-		Tri.V1 = TrianglesData[TriIdx].GetElement(1).GetValue() + StartVertexIndex;
-		Tri.V2 = TrianglesData[TriIdx].GetElement(2).GetValue() + StartVertexIndex;
-
+		if (V0 >= NumSourceVertices || V1 >= NumSourceVertices || V2 >= NumSourceVertices)
+		{
+			NumSkippedTriangles++;
+			return;
+		}
+		CollisionMesh.Triangles.Add(TIndex3<int32>(V0 + StartVertexIndex, V1 + StartVertexIndex, V2 + StartVertexIndex));
 		CollisionMesh.Materials.Add(MaterialIndex);
+	});
+
+	if (NumSkippedTriangles > 0)
+	{
+		UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("AppendStreamsToCollisionMesh: skipped %d triangle(s) with a vertex index past the %u vertices in the stream."),
+			NumSkippedTriangles, NumSourceVertices);
 	}
-	
+	RealtimeMesh::Diagnostics::CountTrianglesExtracted(NumTriangles - NumSkippedTriangles);
+
 	return true;
 }
 
 bool URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(FRealtimeMeshCollisionMesh& CollisionMesh, const RealtimeMesh::FRealtimeMeshStreamSet& Streams, int32 MaterialIndex,
 	int32 FirstTriangle, int32 TriangleCount)
 {
+	return AppendTrianglesToCollisionMesh(CollisionMesh, Streams, MaterialIndex, FirstTriangle, TriangleCount);
+}
+
+bool URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(FRealtimeMeshCollisionMesh& CollisionMesh, const RealtimeMesh::FRealtimeMeshStreamSet& Streams, int32 MaterialIndex,
+	const FRealtimeMeshStreamRange& StreamRange)
+{
+	const int32 FirstIndex = StreamRange.GetMinIndex();
+	return AppendTrianglesToCollisionMesh(CollisionMesh, Streams, MaterialIndex, FirstIndex / REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE,
+		StreamRange.NumPrimitives(REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE));
+}
+
+bool URealtimeMeshCollisionTools::AppendTrianglesToCollisionMesh(FRealtimeMeshCollisionMesh& CollisionMesh, const RealtimeMesh::FRealtimeMeshStreamSet& Streams, int32 MaterialIndex,
+	int32 FirstTriangle, int32 TriangleCount)
+{
 	using namespace RealtimeMesh;
 
-	// DUP-003: validation preamble shared with the non-ranged overload.
 	const FRealtimeMeshStream* PositionStream = nullptr;
 	const FRealtimeMeshStream* TriangleStream = nullptr;
 	const FRealtimeMeshStream* TexCoordsStream = nullptr;
@@ -414,141 +578,181 @@ bool URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(FRealtimeMeshColl
 		return false;
 	}
 
-	CollisionMesh.ReleaseCooked();
-	
-	TMap<uint32, uint32> VertexRemap;
-	const int32 OriginalVertexCount = CollisionMesh.Vertices.Num();
-	
-	TRealtimeMeshStreamBuilder<const TIndex3<uint32>, void> TrianglesData(*TriangleStream);
+	TOptional<FRealtimeMeshStream> ConvertedIndices;
+	FFlatIndexView Indices;
+	if (!GetFlatIndices(*TriangleStream, ConvertedIndices, Indices))
+	{
+		return false;
+	}
 
-	// Validate the requested [FirstTriangle, FirstTriangle + TriangleCount) range against the
-	// actual triangle stream size. Internal callers pass safe ranges today, but a stale or
-	// out-of-range request must be clamped (not trusted) to keep TrianglesData[] indexing in
-	// bounds below. FirstTriangle is clamped into the stream; TriangleCount is clamped so the
-	// range never runs past the end. An empty/inverted range yields TriangleCount == 0 (no-op).
-	const int32 NumAvailableTriangles = TrianglesData.Num();
-	if (FirstTriangle < 0 || TriangleCount < 0 || FirstTriangle > NumAvailableTriangles)
+	CollisionMesh.ReleaseCooked();
+
+	// Clamp the requested range to the stream.
+	const int64 NumAvailableTriangles = Indices.NumIndices / 3;
+	if (FirstTriangle < 0 || TriangleCount < 0 || FirstTriangle > NumAvailableTriangles || TriangleCount > NumAvailableTriangles - FirstTriangle)
 	{
 		UE_LOG(LogRealtimeMeshInterface, Warning,
-			TEXT("AppendStreamsToCollisionMesh: triangle range [%d, %d) out of bounds for stream of %d triangles; clamping."),
+			TEXT("AppendStreamsToCollisionMesh: triangle range [%d, %d) out of bounds for stream of %lld triangles; clamping."),
 			FirstTriangle, FirstTriangle + TriangleCount, NumAvailableTriangles);
 	}
-	FirstTriangle = FMath::Clamp(FirstTriangle, 0, NumAvailableTriangles);
-	TriangleCount = FMath::Clamp(TriangleCount, 0, NumAvailableTriangles - FirstTriangle);
+	const int64 WindowStart = FMath::Clamp<int64>(FirstTriangle, 0, NumAvailableTriangles);
+	const int64 WindowEnd = FMath::Clamp<int64>(static_cast<int64>(FirstTriangle) + FMath::Max(TriangleCount, 0), WindowStart, NumAvailableTriangles);
+	const int64 NumWindowTriangles = WindowEnd - WindowStart;
 
-	CollisionMesh.Triangles.Reserve(CollisionMesh.Triangles.Num() + TriangleCount);
-	CollisionMesh.Materials.Reserve(CollisionMesh.Triangles.Num() + TriangleCount);
+	// Collision keeps only the vertices the triangles use, in source order.
+	const int32 NumSourceVertices = PositionStream->Num();
+	auto IsValidTriangle = [NumSourceVertices](uint32 V0, uint32 V1, uint32 V2)
+	{
+		return V0 < static_cast<uint32>(NumSourceVertices) && V1 < static_cast<uint32>(NumSourceVertices) && V2 < static_cast<uint32>(NumSourceVertices);
+	};
 
-	// Make sure materials is same length as triangles
+	// The span of vertices the triangles use.
+	int32 NumSkippedTriangles = 0;
+	uint32 MinUsed = MAX_uint32;
+	uint32 MaxUsed = 0;
+	ForEachTriangle(Indices, WindowStart, NumWindowTriangles, [&](uint32 V0, uint32 V1, uint32 V2)
+	{
+		if (!IsValidTriangle(V0, V1, V2))
+		{
+			NumSkippedTriangles++;
+			return;
+		}
+		MinUsed = FMath::Min3(MinUsed, V0, FMath::Min(V1, V2));
+		MaxUsed = FMath::Max3(MaxUsed, V0, FMath::Max(V1, V2));
+	});
+	const int64 NumValidTriangles = NumWindowTriangles - NumSkippedTriangles;
+
+	if (NumSkippedTriangles > 0)
+	{
+		UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("AppendStreamsToCollisionMesh: skipped %d triangle(s) with a vertex index past the %d vertices in the stream."),
+			NumSkippedTriangles, NumSourceVertices);
+	}
+
+	// Materials are per triangle, so pad any existing triangles that have none.
 	CollisionMesh.Materials.SetNumZeroed(CollisionMesh.Triangles.Num());
 
+	const int32 OriginalVertexCount = CollisionMesh.Vertices.Num();
+	const int32 DomainMin = NumValidTriangles > 0 ? static_cast<int32>(MinUsed) : 0;
+	const int64 DomainNum = NumValidTriangles > 0 ? static_cast<int64>(MaxUsed) - MinUsed + 1 : 0;
 
-	int32 NewVertexIndex = OriginalVertexCount;
-	const auto RemapVertex = [&](int32 Index)
+	// Which vertices in the span are used: a bit per vertex when the span is near the number of indices, else the
+	// sorted indices themselves, so a few triangles spread over a large stream cost what they use.
+	const bool bDense = DomainNum <= NumValidTriangles * 3 * 4 + 64;
+	TArray<int32> UsedVertices;
+	int32 NumUsed = 0;
+	TArray<uint32> UsedBits;
+	if (bDense && DomainNum > 0)
 	{
-		if (const auto* Found = VertexRemap.Find(Index))
+		UsedBits.SetNumZeroed(static_cast<int32>((DomainNum + 31) / 32));
+		auto Mark = [&](uint32 Vertex)
 		{
-			return *Found;
-		}
-
-		return VertexRemap.FindOrAdd(Index) = NewVertexIndex++;		
-	};
-	
-	for (int32 TriIdx = 0; TriIdx < TriangleCount; TriIdx++)
-	{
-		TIndex3<int32>& Tri = CollisionMesh.Triangles.AddDefaulted_GetRef();
-		Tri.V0 = RemapVertex(TrianglesData[TriIdx + FirstTriangle].GetElement(0).GetValue());
-		Tri.V1 = RemapVertex(TrianglesData[TriIdx + FirstTriangle].GetElement(1).GetValue());
-		Tri.V2 = RemapVertex(TrianglesData[TriIdx + FirstTriangle].GetElement(2).GetValue());
-
-		CollisionMesh.Materials.Add(MaterialIndex);
-	}	
-	
-
-	// Copy in the vertices
-	CollisionMesh.Vertices.SetNum(OriginalVertexCount + VertexRemap.Num());
-	if (PositionStream->IsOfType<FVector3f>())
-	{
-		TRealtimeMeshStreamBuilder<const FVector3f, FVector3f> Positions(*PositionStream);
-		for (const auto& Pair : VertexRemap)
+			const uint32 Local = Vertex - static_cast<uint32>(DomainMin);
+			uint32& Word = UsedBits[Local >> 5];
+			const uint32 Bit = 1u << (Local & 31);
+			NumUsed += (Word & Bit) ? 0 : 1;
+			Word |= Bit;
+		};
+		ForEachTriangle(Indices, WindowStart, NumWindowTriangles, [&](uint32 V0, uint32 V1, uint32 V2)
 		{
-			//checkSlow(Pair.Value >= OriginalVertexCount && Pair.Value < CurrentVertexIndex);
-			
-			CollisionMesh.Vertices[Pair.Value] = Positions[Pair.Key % Positions.Num()];
+			if (IsValidTriangle(V0, V1, V2))
+			{
+				Mark(V0);
+				Mark(V1);
+				Mark(V2);
+			}
+		});
+	}
+	else if (DomainNum > 0)
+	{
+		UsedVertices.Reserve(static_cast<int32>(NumValidTriangles * 3));
+		ForEachTriangle(Indices, WindowStart, NumWindowTriangles, [&](uint32 V0, uint32 V1, uint32 V2)
+		{
+			if (IsValidTriangle(V0, V1, V2))
+			{
+				UsedVertices.Add(static_cast<int32>(V0));
+				UsedVertices.Add(static_cast<int32>(V1));
+				UsedVertices.Add(static_cast<int32>(V2));
+			}
+		});
+		UsedVertices.Sort();
+		UsedVertices.SetNum(Algo::Unique(UsedVertices));
+		NumUsed = UsedVertices.Num();
+	}
+	const bool bContiguous = NumUsed > 0 && DomainNum == NumUsed;
+
+	// Source vertex to collision vertex: an offset when the used vertices are contiguous, a table over the span when
+	// dense, a binary search of the sorted used vertices otherwise.
+	TArray<int32> Remap;
+	if (bDense && NumUsed > 0 && !bContiguous)
+	{
+		Remap.SetNumUninitialized(static_cast<int32>(DomainNum));
+		UsedVertices.Reserve(NumUsed);
+		for (int32 Local = 0; Local < DomainNum; ++Local)
+		{
+			if (UsedBits[Local >> 5] & (1u << (Local & 31)))
+			{
+				Remap[Local] = OriginalVertexCount + UsedVertices.Num();
+				UsedVertices.Add(DomainMin + Local);
+			}
 		}
 	}
-	else
+	auto RemapVertex = [&](uint32 Vertex) -> int32
+	{
+		if (bContiguous)
+		{
+			return static_cast<int32>(Vertex) - DomainMin + OriginalVertexCount;
+		}
+		if (bDense)
+		{
+			return Remap[static_cast<int32>(Vertex) - DomainMin];
+		}
+		return OriginalVertexCount + static_cast<int32>(Algo::LowerBound(UsedVertices, static_cast<int32>(Vertex)));
+	};
+
+	CollisionMesh.Vertices.SetNumUninitialized(OriginalVertexCount + NumUsed);
+	FVector3f* OutPositions = CollisionMesh.Vertices.GetData() + OriginalVertexCount;
+	if (bContiguous && PositionStream->IsOfType<FVector3f>())
+	{
+		FMemory::Memcpy(OutPositions, PositionStream->GetData<FVector3f>() + DomainMin, sizeof(FVector3f) * NumUsed);
+	}
+	else if (NumUsed > 0)
 	{
 		TRealtimeMeshStreamBuilder<const FVector3f, void> Positions(*PositionStream);
-		for (const auto& Pair : VertexRemap)
+		for (int32 Index = 0; Index < NumUsed; ++Index)
 		{
-			//checkSlow(Pair.Value >= OriginalVertexCount && Pair.Value < CurrentVertexIndex);
-			
-			CollisionMesh.Vertices[Pair.Value] = Positions[Pair.Key % Positions.Num()];
-		}	
+			OutPositions[Index] = Positions[bContiguous ? DomainMin + Index : UsedVertices[Index]];
+		}
 	}
+
+	CollisionMesh.Triangles.Reserve(CollisionMesh.Triangles.Num() + static_cast<int32>(NumValidTriangles));
+	CollisionMesh.Materials.Reserve(CollisionMesh.Triangles.Num() + static_cast<int32>(NumValidTriangles));
+	ForEachTriangle(Indices, WindowStart, NumWindowTriangles, [&](uint32 V0, uint32 V1, uint32 V2)
+	{
+		if (IsValidTriangle(V0, V1, V2))
+		{
+			CollisionMesh.Triangles.Add(TIndex3<int32>(RemapVertex(V0), RemapVertex(V1), RemapVertex(V2)));
+			CollisionMesh.Materials.Add(MaterialIndex);
+		}
+	});
+	RealtimeMesh::Diagnostics::CountTrianglesExtracted(NumValidTriangles);
 
 	if (UPhysicsSettings::Get()->bSupportUVFromHitResults)
 	{
-		if (TexCoordsStream)
+		ConformCollisionTexCoords(CollisionMesh.TexCoords, CollisionMesh.Vertices.Num(), TexCoordsStream);
+		if (TexCoordsStream && TexCoordsStream->Num() > 0)
 		{
-			// We use the max number of UV channels across the appended data.
-			// We simply zero-fill the unallocated channel sections.
-			const int32 NumTexCoordStreams = FMath::Max(CollisionMesh.TexCoords.Num(), TexCoordsStream->GetNumElements());		
-			CollisionMesh.TexCoords.SetNum(NumTexCoordStreams);
-			for (int32 Index = 0; Index < NumTexCoordStreams; Index++)
-			{
-				CollisionMesh.TexCoords[Index].SetNumZeroed(CollisionMesh.Vertices.Num());
-			}
-			
 			for (int32 ChannelIndex = 0; ChannelIndex < TexCoordsStream->GetNumElements(); ChannelIndex++)
-			{				
+			{
+				const FTexCoordReader UVData(*TexCoordsStream, ChannelIndex);
+				FVector2f* OutUVs = CollisionMesh.TexCoords[ChannelIndex].GetData() + OriginalVertexCount;
+				for (int32 Index = 0; Index < NumUsed; ++Index)
 				{
-					// DUP-003: single conversion-aware path. The type-erased strided builder converts any stored
-					// UV element type (FVector2f / FVector2DHalf / other) to FVector2f, so the former per-type
-					// branches collapse onto this one - the same void path the non-ranged overload already uses.
-					TRealtimeMeshStridedStreamBuilder<const FVector2f, void> UVData(*TexCoordsStream, ChannelIndex);
-					auto& CollisionUVChannel = CollisionMesh.TexCoords[ChannelIndex];
-					// Size to cover every remapped vertex index so all Pair.Value writes are in-bounds.
-					// Zero-fill so vertices without a corresponding UV get a default (zero) UV.
-					CollisionUVChannel.SetNumZeroed(OriginalVertexCount + VertexRemap.Num());
-
-					if (UVData.Num() > 0)
-					{
-						for (const auto& Pair : VertexRemap)
-						{
-							//checkSlow(Pair.Value >= OriginalVertexCount && Pair.Value < CurrentVertexIndex);
-
-							// Skip source vertices with no corresponding UV; leave them zeroed rather than wrapping.
-							if (static_cast<int32>(Pair.Key) < UVData.Num())
-							{
-								CollisionUVChannel[Pair.Value] = UVData[Pair.Key];
-							}
-						}
-					}
+					OutUVs[Index] = UVData.Read(bContiguous ? DomainMin + Index : UsedVertices[Index]);
 				}
-			}
-
-			for (int32 ChannelIndex = TexCoordsStream->GetNumElements(); ChannelIndex < CollisionMesh.TexCoords.Num(); ChannelIndex++)
-			{
-				CollisionMesh.TexCoords[ChannelIndex].SetNumZeroed(CollisionMesh.Vertices.Num());
-			}			
-		}
-		else
-		{
-			// Zero fill data to vertex data length
-
-			if (CollisionMesh.TexCoords.Num() < 1)
-			{
-				CollisionMesh.TexCoords.SetNum(1);
-			}
-			for (int32 Index = 0; Index < CollisionMesh.TexCoords.Num(); Index++)
-			{
-				CollisionMesh.TexCoords[Index].SetNumZeroed(CollisionMesh.Vertices.Num());
 			}
 		}
 	}
-	
+
 	return true;
 }
 

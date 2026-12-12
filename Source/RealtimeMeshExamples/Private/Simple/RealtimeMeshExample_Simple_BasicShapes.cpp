@@ -8,14 +8,14 @@ using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_BasicShapes::ARealtimeMeshExample_Simple_BasicShapes()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_BasicShapes",
 		"URealtimeMeshSimple: generate primitive boxes with URealtimeMeshBasicShapeTools instead of hand-authoring vertices.");
 }
 
-void ARealtimeMeshExample_Simple_BasicShapes::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_BasicShapes::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 	RealtimeMesh->SetupMaterialSlot(0, "DefaultMaterial");
 
@@ -33,11 +33,8 @@ void ARealtimeMeshExample_Simple_BasicShapes::OnConstruction(const FTransform& T
 		FRealtimeMeshStreamSet BoxStreamSet;
 		URealtimeMeshBasicShapeTools::AppendBoxMesh(BoxStreamSet, Box.Radius, FTransform3f(Box.Location), 0, Box.Color);
 
-		const FRealtimeMeshBufferSetKey BoxGroupKey = FRealtimeMeshBufferSetKey::Create(LODKey, FName(Box.Name));
-		const FRealtimeMeshSectionKey BoxSectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(BoxGroupKey, 0);
-
-		RealtimeMesh->CreateBufferSet(BoxGroupKey, BoxStreamSet);
-		RealtimeMesh->UpdateSectionConfig(BoxSectionKey, FRealtimeMeshSectionConfig(0));
+		// Each box is its own buffer set. Its one section draws with material slot 0.
+		RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(LODKey, FName(Box.Name)), MoveTemp(BoxStreamSet));
 	}
 
 	VerifyMeshBuilt();

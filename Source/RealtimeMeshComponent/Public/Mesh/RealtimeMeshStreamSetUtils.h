@@ -7,14 +7,11 @@
 #include "Core/RealtimeMeshLayoutDispatch.h"
 #include "Math/Box.h"
 
-// General stream-set utilities. (Split out of the former RealtimeMeshAlgo.h; the
-// namespace name is retained for source compatibility.)
+// General stream-set utilities. The RealtimeMeshAlgo namespace name is kept for source compatibility.
 namespace RealtimeMeshAlgo
 {
 	/**
-	 * Compute the axis-aligned bounding box of a stream set's position stream.
-	 * Supports both single- and double-precision position layouts; reads happen
-	 * through TLayoutDispatch so the inner loop is monomorphized per type.
+	 * Bounds of the position stream (FVector3f or FVector3d layouts).
 	 * Returns an empty box if there's no position stream or it's empty.
 	 */
 	inline FBox3f ComputeBounds(const RealtimeMesh::FRealtimeMeshStreamSet& Streams)

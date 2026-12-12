@@ -12,7 +12,7 @@ You attach a mesh with `InitializeRealtimeMesh` on the component:
 URealtimeMeshSimple* Mesh = Component->InitializeRealtimeMesh<URealtimeMeshSimple>();
 ```
 
-That one choice determines everything downstream: how you supply vertices, how you update them, and whether a CPU copy of the mesh is kept around. This page helps you pick. Each type then has its own page with the full API.
+The class determines how you supply and update vertices, and whether a CPU copy of the mesh is kept. Each type has its own page with the full API.
 
 ## The four types
 
@@ -23,7 +23,20 @@ That one choice determines everything downstream: how you supply vertices, how y
 | **Dynamic** | `URealtimeMeshDynamic` | `RealtimeMeshExt` | A `UDynamicMesh` or `FDynamicMesh3` | You already work in Geometry Scripting. |
 | **Constructed** | `URealtimeMeshConstructed` | `RealtimeMeshExt` | A generator plus some parameters | Geometry is produced on demand from parameters, with no CPU copy kept. |
 
-Simple and Procedural live in the core module, so they are always available. Dynamic and Constructed live in `RealtimeMeshExt`, which you have to add to your `.Build.cs`. Their pages explain how.
+Simple and Procedural are in the core module. Dynamic and Constructed are in the Pro `RealtimeMeshExt` module, which you add to your `.Build.cs`.
+
+## What each type can do
+
+| | Simple | Procedural | Dynamic | Constructed |
+| --- | --- | --- | --- | --- |
+| **Sections** | One per poly group, made for you, or your own | One per section index | One per material ID (or per polygroup) | Whatever the generator returns |
+| **LODs** | Up to 8 | LOD 0 only | LOD 0 only | Whatever the generator's structure lists |
+| **Updates** | Replace a buffer set, or edit values in place | `UpdateMeshSection`, one stream at a time if you like | `EditMesh`, with a fast path for vertex-only changes | `Regenerate` only the dirty parts |
+| **Collision** | Simple shapes, and per-triangle collision for sections you flag | `bCreateCollision` per section, plus convex shapes | Whole-mesh complex collision plus simple shapes | Returned by the generator |
+| **Distance fields and Lumen cards** (Pro) | `URealtimeMeshSDFLibrary` | `URealtimeMeshSDFLibrary` | `URealtimeMeshSDFLibrary` | Not supported |
+| **Nanite** (Pro) | `URealtimeMeshNaniteLibrary` | `URealtimeMeshNaniteLibrary` | `URealtimeMeshNaniteLibrary` | Returned by the generator, or built and applied yourself |
+
+The distance field, Lumen card and Nanite helpers read the geometry the mesh already holds, so call them again after you change it. See [Distance Fields](../rendering/distance-fields/), [Lumen Cards](../rendering/lumen-cards/) and [Runtime Nanite](../rendering/nanite/).
 
 ## Choosing
 
@@ -35,8 +48,4 @@ Simple and Procedural live in the core module, so they are always available. Dyn
 
 **Choose Constructed for geometry that is a function of parameters.** `URealtimeMeshConstructed` holds a *generator* and some per-mesh parameters, and regenerates its geometry on demand. There is no CPU copy of the mesh kept around, which matters when you have hundreds of them. This is what the spatial streaming system is built on. See [Constructed](./realtime-mesh-constructed/).
 
-## What they have in common
-
-All four are `URealtimeMesh` classes, so everything in [Key Concepts](../keyconcepts/) and [Component Core](../component-core/) applies whichever you pick. Material slots, buffer sets and sections, LODs, and collision are all configured the same way.
-
-The differences are entirely in *how geometry goes in* and *what update paths you get back out*.
+All four are `URealtimeMesh` classes, so material slots and the rest of [Component Core](../component-core/) work the same whichever you pick. Procedural and Dynamic only fill LOD 0, so use Simple or Constructed if you need more LODs.

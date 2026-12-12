@@ -11,20 +11,12 @@ class FResourceArrayInterface;
 namespace RealtimeMesh
 {
 	/**
-	 * Abstract base for stream-like resources. Two concrete kinds exist today:
-	 *   - FRealtimeMeshStream     — CPU-backed byte buffer with a runtime layout
-	 *                                descriptor. Resizable. Serializable. Can join
-	 *                                an FRealtimeMeshStreamLinkage.
-	 *   - FRealtimeMeshGPUStream  — GPU-only. Format and element count are declared
-	 *                                on the CPU side but there are no CPU bytes;
-	 *                                the buffer lives on the GPU. Not resizable, not
-	 *                                serializable, cannot join a linkage.
+	 * Abstract base for stream-like resources:
+	 *   - FRealtimeMeshStream: CPU-backed, resizable, serializable, can join a linkage.
+	 *   - FRealtimeMeshGPUStream: GPU-only buffer; none of the above.
 	 *
-	 * Render-path note: the default vertex factory binds the named streams
-	 * (Position, Tangents, TexCoords, Color) and the index streams. Custom user
-	 * stream keys can be added at the data layer and uploaded to GPU, but the
-	 * default vertex factory will not consume them. Wiring custom keys into
-	 * vertex factory inputs is a separate (future) pass.
+	 * The default vertex factory only consumes the well-known keys (Position, Tangents,
+	 * TexCoords, Color, indices); custom keys are uploaded but not bound.
 	 */
 	class REALTIMEMESHCOMPONENT_API IRealtimeMeshStream
 	{
@@ -36,14 +28,10 @@ namespace RealtimeMesh
 		virtual int32 GetStride() const = 0;
 		virtual int32 Num() const = 0;
 
-		// True for CPU-backed streams (FRealtimeMeshStream). False for GPU-only
-		// streams (FRealtimeMeshGPUStream). Callers that need to access CPU bytes,
-		// resize, or serialize must check this and downcast.
+		// Check before downcasting to FRealtimeMeshStream for CPU byte access, resize or serialization.
 		virtual bool IsCPUBacked() const = 0;
 
-		// CPU streams return themselves (as FResourceArrayInterface*) so the upload
-		// path can hand the bytes to the RHI. GPU streams return nullptr — they
-		// have no CPU resource to upload.
+		// CPU streams return themselves for RHI upload; GPU streams return nullptr.
 		virtual FResourceArrayInterface* GetCPUResourceArray() = 0;
 		virtual const FResourceArrayInterface* GetCPUResourceArray() const = 0;
 	};

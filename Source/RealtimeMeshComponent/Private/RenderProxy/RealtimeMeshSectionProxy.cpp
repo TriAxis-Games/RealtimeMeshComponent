@@ -3,6 +3,9 @@
 #include "RenderProxy/RealtimeMeshSectionProxy.h"
 #include "RenderProxy/RealtimeMeshBufferSetProxy.h"
 #include "RenderProxy/RealtimeMeshVertexFactory.h"
+#include "RenderProxy/RealtimeMeshBufferCreation.h"
+#include "Core/RealtimeMeshEngineCompat.h"
+#include "Containers/ResourceArray.h"
 
 namespace RealtimeMesh
 {
@@ -22,15 +25,30 @@ namespace RealtimeMesh
 
 	TSharedRef<FRealtimeMeshSectionProxy> FRealtimeMeshSectionProxy::Clone() const
 	{
-		return MakeShared<FRealtimeMeshSectionProxy>(*this);
+		// Same deleter as the factory: the last reference can drop on the game thread.
+		return MakeShareable(new FRealtimeMeshSectionProxy(*this), FRealtimeMeshRenderThreadDeleter<FRealtimeMeshSectionProxy>());
+	}
+
+	FBufferRHIRef FRealtimeMeshSectionProxy::CreateIndirectArgsBuffer(FRHICommandListBase& RHICmdList, TConstArrayView<uint32> InitialArgs, const TCHAR* DebugName)
+	{
+		check(InitialArgs.Num() > 0);
+
+		TResourceArray<uint32> Data;
+		Data.Append(InitialArgs.GetData(), InitialArgs.Num());
+
+		FRealtimeMeshBufferCreateParams Params;
+		Params.DebugName = DebugName;
+		Params.Size = Data.GetResourceDataSize();
+		Params.Stride = sizeof(uint32);
+		Params.Usage = IndirectArgsBufferUsage;
+		Params.InitialState = ERHIAccess::IndirectArgs;
+		Params.InitialData = &Data;
+		return CreateRealtimeMeshBuffer(RHICmdList, Params);
 	}
 
 	void FRealtimeMeshSectionProxy::UpdateConfig(const FRealtimeMeshSectionConfig& NewConfig)
 	{
-		if (Config != NewConfig)
-		{
-			Config = NewConfig;
-		}
+		Config = NewConfig;
 	}
 
 	void FRealtimeMeshSectionProxy::UpdateStreamRange(const FRealtimeMeshStreamRange& NewStreamRange)
@@ -47,15 +65,9 @@ namespace RealtimeMesh
 		FMeshBatchElement& BatchElement = MeshBatch.Elements[0];
 
 		BatchElement.PrimitiveUniformBuffer = PrimitiveUniformBuffer;
-		//BatchElement.PrimitiveUniformBufferResource = nullptr;
-		//BatchElement.LooseParametersUniformBuffer = nullptr;
-		//BatchElement.IndexBuffer = nullptr; // &VertexFactory->GetIndexBuffer(bDepthOnly, bMatrixInverted, Params.ResourceSubmitter);
-		//BatchElement.UserData = nullptr;
-		//BatchElement.VertexFactoryUserData = nullptr;
 
-		// GPU-driven indirect draw: NumPrimitives==0 tells the engine to source the index count
-		// from IndirectArgsBuffer. The vertex/index range still bounds the draw to the allocated
-		// capacity (StreamRange), the args buffer just decides how much of it is drawn this frame.
+		// Indirect draw: NumPrimitives==0 makes the engine read the index count from IndirectArgsBuffer.
+		// StreamRange still bounds the draw to the allocated capacity.
 		const bool bIndirect = IndirectArgsBuffer.IsValid();
 		BatchElement.IndirectArgsBuffer = bIndirect ? IndirectArgsBuffer.GetReference() : nullptr;
 		BatchElement.IndirectArgsOffset = bIndirect ? IndirectArgsOffset : 0;
@@ -63,18 +75,15 @@ namespace RealtimeMesh
 		BatchElement.FirstIndex = StreamRange.GetMinIndex();
 		BatchElement.NumPrimitives = bIndirect ? 0 : StreamRange.NumPrimitives(REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE);
 
-		//BatchElement.NumInstances = 1;
-		//BatchElement.BaseVertexIndex = 0;
 		BatchElement.MinVertexIndex = StreamRange.GetMinVertex();
 		BatchElement.MaxVertexIndex = StreamRange.GetMaxVertex();
-		//BatchElement.UserIndex = -1;
 		BatchElement.MinScreenSize = 0;
 		BatchElement.MaxScreenSize = 1;
 
 		BatchElement.InstancedLODIndex = 0;
 		BatchElement.InstancedLODRange = 0;
 		BatchElement.bUserDataIsColorVertexBuffer = false;
-#if RMC_ENGINE_BELOW_5_8 // 5.8 removed FMeshBatchElement::bIsSplineProxy
+#if RMC_ENGINE_MESH_BATCH_HAS_SPLINE_PROXY
 		BatchElement.bIsSplineProxy = false;
 #endif
 		BatchElement.bIsInstanceRuns = false;
@@ -87,24 +96,28 @@ namespace RealtimeMesh
 #endif
 
 		check(BatchElement.NumPrimitives <= (static_cast<const FRealtimeMeshIndexBuffer*>(BatchElement.IndexBuffer)->Num() - BatchElement.FirstIndex) / 3);
-		check((int32)BatchElement.NumPrimitives <= StreamRange.NumPrimitives(REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE));
-		check((int32)BatchElement.MaxVertexIndex <= StreamRange.GetMaxVertex());
 
 		return true;
 	}
 
 	void FRealtimeMeshSectionProxy::UpdateCachedState(FRealtimeMeshBufferSetProxy& ParentGroup)
 	{
+		UpdateCachedState(AsConst(ParentGroup));
+	}
+
+	void FRealtimeMeshSectionProxy::UpdateCachedState(const FRealtimeMeshBufferSetProxy& ParentGroup)
+	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshSectionProxy::UpdateCachedState);
 
 		bRangeChanged = false;
+		bLayoutChanged = false;
 
 		bool bHasValidMeshData = StreamRange.NumPrimitives(REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE) > 0 &&
 			StreamRange.NumVertices() >= REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE;
 
 		if (bHasValidMeshData)
 		{
-			// The range must also be one the bound vertex factory can actually serve.
+			// The bound vertex factory must also be able to serve the range.
 			bHasValidMeshData = ParentGroup.GetVertexFactory().IsValid() && ParentGroup.GetVertexFactory()->IsValidStreamRange(StreamRange);
 		}
 
@@ -129,6 +142,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSectionProxy::Reset()
 	{
+		bLayoutChanged = true;
 		Config = FRealtimeMeshSectionConfig();
 		StreamRange = FRealtimeMeshStreamRange();
 		DrawMask = FRealtimeMeshDrawMask();

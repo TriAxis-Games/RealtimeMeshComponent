@@ -9,19 +9,10 @@
 namespace RealtimeMesh
 {
 	/**
-	 * Compile-time-typed dispatch over a runtime stream layout. Hands the
-	 * lambda a TArrayView typed to whichever element type matches the stream's
-	 * layout; the lambda is monomorphized per type so its inner loop is direct
-	 * memcpy / native arithmetic with no per-row dispatch.
-	 *
-	 * Use this instead of writing a chain of `if (Stream.GetLayout() == ...)
-	 * else if ...` branches across stream-consuming utilities. The compiler
-	 * generates one specialization of the lambda body per type in the list.
-	 *
-	 * Visit returns true if a specialization fired, false if the stream's
-	 * layout didn't match any of the supplied types. Callers that need a slow
-	 * fallback can check the return value and route to a per-row converting
-	 * path.
+	 * Typed dispatch over a runtime stream layout: calls the lambda with a TArrayView of
+	 * whichever of Ts matches the stream's layout, so its loop runs on native types with no
+	 * per-row dispatch. Returns false if no type matched (callers can fall back to a
+	 * converting path).
 	 *
 	 * Example:
 	 *
@@ -39,14 +30,12 @@ namespace RealtimeMesh
 	template <typename... Ts>
 	struct TLayoutDispatch
 	{
-		// Const variant — lambda receives TArrayView<const T> for one of the Ts.
 		template <typename FnType>
 		static bool Visit(const FRealtimeMeshStream& Stream, FnType&& Fn)
 		{
 			return VisitImpl<FnType, Ts...>(Stream, Forward<FnType>(Fn));
 		}
 
-		// Mutable variant — lambda receives TArrayView<T> for one of the Ts.
 		template <typename FnType>
 		static bool VisitMutable(FRealtimeMeshStream& Stream, FnType&& Fn)
 		{
@@ -98,14 +87,9 @@ namespace RealtimeMesh
 	};
 
 	/**
-	 * Sibling of TLayoutDispatch that matches on element type only, ignoring
-	 * the number of elements per row. The lambda receives a flat TArrayView<T>
-	 * over all elements in the stream (Num() rows × NumElements columns).
-	 *
-	 * Useful for "I have an integer-index stream and don't care whether it's
-	 * stored as scalar uint16 or as TIndex3<uint16>" — the flat view exposes
-	 * all the integers regardless. Compare to TLayoutDispatch<TIndex3<uint16>>
-	 * which only fires for the multi-element shape.
+	 * Like TLayoutDispatch but matches element type only, ignoring elements per row. The lambda
+	 * gets a flat view of Num() * NumElements values (e.g. uint16 matches both scalar uint16 and
+	 * TIndex3<uint16> index streams).
 	 */
 	template <typename... Ts>
 	struct TElementDispatch

@@ -27,11 +27,9 @@ using namespace RealtimeMesh;
 namespace
 {
 #if WITH_EDITOR
-	// Appends one StreamSet's geometry into MeshDescription, resolving each triangle's poly-group
-	// value to a target polygon group via ResolvePolygonGroup. Uses conversion-aware readers so
-	// packed normals / half-precision UVs / 16-bit indices are all handled correctly. Accumulates
-	// the emitted triangle count and flags whether the StreamSet lacked normals (so the caller can
-	// have the build recompute them). Shared by the StreamSet and RealtimeMesh export paths.
+	// Appends one StreamSet into MeshDescription, mapping poly-group values via ResolvePolygonGroup.
+	// Conversion-aware readers handle packed normals, half UVs and 16-bit indices. Accumulates the
+	// triangle count and flags missing normals so the caller can have the build recompute them.
 	void AppendStreamSetToMeshDescription(
 		FMeshDescription& MeshDescription,
 		const FRealtimeMeshStreamSet& StreamSet,
@@ -52,8 +50,18 @@ namespace
 		const FRealtimeMeshStream* ColorStream = StreamSet.Find(FRealtimeMeshStreams::Color);
 		const FRealtimeMeshStream* PolyGroupStream = StreamSet.Find(FRealtimeMeshStreams::PolyGroups);
 
+		// Three indices per row or one, in any format the Triangles stream may hold.
+		const int32 IndicesPerRow = TriangleStream->GetLayout().GetNumElements();
+		if (!FRealtimeMeshStreamSchema::FindChecked(FRealtimeMeshStreams::Triangles).AcceptsLayout(TriangleStream->GetLayout())
+			|| (static_cast<int64>(TriangleStream->Num()) * IndicesPerRow) % 3 != 0)
+		{
+			UE_LOG(LogRealtimeMesh, Warning, TEXT("CopyStreamSetToStaticMesh: the Triangles stream (%s) isn't whole triangles in a format it may hold; skipped."),
+				*TriangleStream->GetLayout().ToString());
+			return;
+		}
+
 		const int32 NumVertices = PositionStream->Num();
-		const int32 NumTriangles = TriangleStream->Num();
+		const int32 NumTriangles = static_cast<int32>(static_cast<int64>(TriangleStream->Num()) * IndicesPerRow / 3);
 
 		const bool bUseTangents = TangentStream && Options.bWantTangents;
 		const bool bUseUVs = UVStream && Options.bWantUVs;
@@ -71,10 +79,16 @@ namespace
 		TVertexInstanceAttributesRef<FVector4f> InstanceColors = Attributes.GetVertexInstanceColors();
 
 		const TRealtimeMeshStreamBuilder<const FVector3f, void> PositionData(*PositionStream);
-		const TRealtimeMeshStreamBuilder<const TIndex3<uint32>, void> TriangleData(*TriangleStream);
+		TOptional<TRealtimeMeshStreamBuilder<const TIndex3<uint32>, void>> TriangleData;
+		TOptional<TRealtimeMeshStreamBuilder<const uint32, void>> FlatIndexData;
+		if (IndicesPerRow == 3) { TriangleData.Emplace(*TriangleStream); }
+		else { FlatIndexData.Emplace(*TriangleStream); }
+		const auto GetTriangle = [&](int32 TriIdx)
+		{
+			return TriangleData.IsSet() ? TriangleData->GetValue(TriIdx)
+				: TIndex3<uint32>(FlatIndexData->GetValue(TriIdx * 3), FlatIndexData->GetValue(TriIdx * 3 + 1), FlatIndexData->GetValue(TriIdx * 3 + 2));
+		};
 
-		// Hoist the optional attribute stream readers out of the per-corner/per-triangle loops so
-		// they are constructed once, not per vertex-instance / triangle.
 		TOptional<TRealtimeMeshStreamBuilder<const FRealtimeMeshTangentsHighPrecision, void>> TangentData;
 		if (bUseTangents) { TangentData.Emplace(*TangentStream); }
 		TOptional<TRealtimeMeshStridedStreamBuilder<const FVector2f, void>> UVData;
@@ -84,7 +98,6 @@ namespace
 		TOptional<TRealtimeMeshStreamBuilder<const int32, void>> PolyGroupData;
 		if (bUsePolyGroups) { PolyGroupData.Emplace(*PolyGroupStream); }
 
-		// Reserve up front now that the vertex/triangle counts are known.
 		MeshDescription.ReserveNewVertices(NumVertices);
 		MeshDescription.ReserveNewVertexInstances(NumTriangles * 3);
 		MeshDescription.ReserveNewEdges(NumTriangles * 3);
@@ -102,7 +115,7 @@ namespace
 
 		for (int32 TriIdx = 0; TriIdx < NumTriangles; TriIdx++)
 		{
-			const TIndex3<uint32> Tri = TriangleData.GetValue(TriIdx);
+			const TIndex3<uint32> Tri = GetTriangle(TriIdx);
 			if (Tri.V0 >= (uint32)NumVertices || Tri.V1 >= (uint32)NumVertices || Tri.V2 >= (uint32)NumVertices)
 			{
 				continue;
@@ -187,8 +200,7 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetToStaticMesh(const FRealtime
 	Attributes.Register();
 	TPolygonGroupAttributesRef<FName> PolyGroupSlotNames = Attributes.GetPolygonGroupMaterialSlotNames();
 
-	// One polygon group per distinct poly-group value, named "Material_<n>" so the build matches it
-	// to a static material slot (each poly group becomes its own section/material).
+	// One polygon group per poly-group value, named "Material_<n>" so the build matches it to a material slot.
 	TMap<int32, FPolygonGroupID> PolyGroupValueToID;
 	auto ResolvePolygonGroup = [&](int32 PolyGroupValue) -> FPolygonGroupID
 	{
@@ -212,7 +224,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetToStaticMesh(const FRealtime
 		return false;
 	}
 
-	// Give the static mesh a material slot per polygon group (matching names) if it has none yet.
 	if (OutStaticMesh->GetStaticMaterials().Num() == 0)
 	{
 		TArray<int32> PolyGroupValues;
@@ -255,8 +266,7 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh(const UStatic
 	}
 
 #if WITH_EDITOR
-	// Prefer the editor source MeshDescription when it's available — it's higher fidelity than the
-	// cooked render data (which has been through build-time vertex splitting / optimization).
+	// Prefer the source MeshDescription: render data has been through build-time splitting/optimization.
 	const int32 SourceLODIndex = FMath::Clamp(Options.LODIndex, 0, FMath::Max(0, InStaticMesh->GetNumSourceModels() - 1));
 	if (InStaticMesh->IsMeshDescriptionValid(SourceLODIndex))
 	{
@@ -331,7 +341,6 @@ URealtimeMeshSimple* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshFromStati
 		return ToRealtimeMesh;
 	}
 
-	// Grab the materials
 	if (Options.bWantsMaterials)
 	{
 		const auto& Materials = FromStaticMeshAsset->GetStaticMaterials();
@@ -341,14 +350,12 @@ URealtimeMeshSimple* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshFromStati
 		}		
 	}
 
-	// Grab all the LODs
 	const int32 MinLOD = FMath::Clamp(Options.MinLODIndex, 0, FromStaticMeshAsset->GetNumLODs() - 1);
 	const int32 MaxLOD = FMath::Clamp(Options.MaxLODIndex, 0, FromStaticMeshAsset->GetNumLODs() - 1);
 	
 	for (int32 LODIndex = MinLOD; LODIndex <= MaxLOD; LODIndex++)
 	{
 		FStreamSetStaticMeshConversionOptions SectionOptions;
-		//SectionOptions.LODType = Options.LODType;
 		SectionOptions.LODIndex = LODIndex;
 		SectionOptions.bWantTangents = Options.bWantTangents;
 		SectionOptions.bWantUVs = Options.bWantUVs;
@@ -365,29 +372,25 @@ URealtimeMeshSimple* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshFromStati
 		}
 
 		const FRealtimeMeshLODKey LODKey = LODIndex > MinLOD? ToRealtimeMesh->AddLOD(FRealtimeMeshLODConfig()) : FRealtimeMeshLODKey(0);
-		const FRealtimeMeshBufferSetKey SectionGroupKey = FRealtimeMeshBufferSetKey::Create(LODKey, "Default");
+		const FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::Create(LODKey, "Default");
 
 		if (FromStaticMeshAsset->GetRenderData())
 		{
 			ToRealtimeMesh->UpdateLODConfig(LODKey, FRealtimeMeshLODConfig(FromStaticMeshAsset->GetRenderData()->ScreenSize[LODIndex].GetValue()));
 		}
-		ToRealtimeMesh->CreateBufferSet(SectionGroupKey, MoveTemp(Streams));
+		ToRealtimeMesh->CreateBufferSet(BufferSetKey, MoveTemp(Streams));
 	}
 
-	// Copy distance field if requested. DistanceFieldData is null when the asset was built
-	// without 'Generate Mesh Distance Fields' (project or per-asset setting).
+	// DistanceFieldData is null when the asset was built without 'Generate Mesh Distance Fields'.
 	if (Options.bWantsDistanceField && FromStaticMeshAsset->GetRenderData() && FromStaticMeshAsset->GetRenderData()->LODResources.IsValidIndex(0)
 		&& FromStaticMeshAsset->GetRenderData()->LODResources[0].DistanceFieldData)
 	{
-		// Grab a copy of the data
 		FRealtimeMeshDistanceField DistancField(*FromStaticMeshAsset->GetRenderData()->LODResources[0].DistanceFieldData);
 		ToRealtimeMesh->SetDistanceField(MoveTemp(DistancField));
 	}
 
-	// Copy card representation if requested
 	if (Options.bWantsLumenCards && FromStaticMeshAsset->GetRenderData() && FromStaticMeshAsset->GetRenderData()->LODResources.IsValidIndex(0))
 	{
-		// Grab a copy of the data
 		if (FromStaticMeshAsset->GetRenderData()->LODResources[0].CardRepresentationData)
 		{
 			FRealtimeMeshCardRepresentation CardRepresentation(*FromStaticMeshAsset->GetRenderData()->LODResources[0].CardRepresentationData);
@@ -421,7 +424,7 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 		return ToStaticMeshAsset;
 	}
 
-	// --- Materials: one static material slot per RealtimeMesh material slot ---
+	// One static material slot per RealtimeMesh material slot.
 	ToStaticMeshAsset->GetStaticMaterials().Empty();
 	if (Options.bWantsMaterials)
 	{
@@ -440,7 +443,7 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 			StaticMaterial.UVChannelData = FMeshUVChannelInfo(1.0f);
 		}
 	}
-	// Always have at least one slot so polygons have somewhere to live.
+	// At least one slot so polygons have somewhere to live.
 	if (ToStaticMeshAsset->GetStaticMaterials().Num() == 0)
 	{
 		FStaticMaterial& StaticMaterial = ToStaticMeshAsset->GetStaticMaterials().AddDefaulted_GetRef();
@@ -450,7 +453,6 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 	}
 	const int32 NumSlots = ToStaticMeshAsset->GetStaticMaterials().Num();
 
-	// LOD 0 section groups.
 	const TArray<FRealtimeMeshLODKey> LODs = FromRealtimeMesh->GetLODs();
 	if (LODs.Num() == 0)
 	{
@@ -458,15 +460,15 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 		Outcome = ERealtimeMeshOutcomePins::Failure;
 		return ToStaticMeshAsset;
 	}
-	const TArray<FRealtimeMeshBufferSetKey> SectionGroups = FromRealtimeMesh->GetBufferSets(LODs[0]);
-	if (SectionGroups.Num() == 0)
+	const TArray<FRealtimeMeshBufferSetKey> BufferSets = FromRealtimeMesh->GetBufferSets(LODs[0]);
+	if (BufferSets.Num() == 0)
 	{
-		UE_LOG(LogRealtimeMesh, Warning, TEXT("CopyRealtimeMeshToStaticMesh: No section groups in LOD 0"));
+		UE_LOG(LogRealtimeMesh, Warning, TEXT("CopyRealtimeMeshToStaticMesh: No buffer sets in LOD 0"));
 		Outcome = ERealtimeMeshOutcomePins::Failure;
 		return ToStaticMeshAsset;
 	}
 
-	// --- Build a single LOD0 MeshDescription spanning every section group ---
+	// A single LOD0 MeshDescription spanning every buffer set.
 	ToStaticMeshAsset->SetNumSourceModels(1);
 
 	FMeshDescription* MeshDescription = ToStaticMeshAsset->CreateMeshDescription(0);
@@ -474,8 +476,7 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 	Attributes.Register();
 	TPolygonGroupAttributesRef<FName> PolyGroupSlotNames = Attributes.GetPolygonGroupMaterialSlotNames();
 
-	// One polygon group per material slot, tagged with the slot name so the build matches it to
-	// the corresponding StaticMaterial (i.e. each material becomes its own static-mesh section).
+	// One polygon group per material slot, tagged with the slot name so the build matches it to its StaticMaterial.
 	TArray<FPolygonGroupID> SlotToPolyGroup;
 	SlotToPolyGroup.Reserve(NumSlots);
 	for (int32 Slot = 0; Slot < NumSlots; Slot++)
@@ -488,10 +489,10 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 	int32 TotalTriangles = 0;
 	bool bAnyGroupMissingNormals = false;
 
-	for (const FRealtimeMeshBufferSetKey& GroupKey : SectionGroups)
+	for (const FRealtimeMeshBufferSetKey& GroupKey : BufferSets)
 	{
-		// Map this group's poly-group indices -> material slots (from each section's config).
-		// Section keys are named "Section_PolyGroup_<N>"; a singular-section group uses N=0.
+		// Poly-group index -> material slot, from each section's config. Section keys are named
+		// "Section_PolyGroup_<N>"; a buffer set with a single section uses N=0.
 		TMap<int32, int32> PolyGroupToSlot;
 		for (const FRealtimeMeshSectionKey& SectionKey : FromRealtimeMesh->GetSectionsInBufferSet(GroupKey))
 		{
@@ -530,7 +531,7 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 		return ToStaticMeshAsset;
 	}
 
-	// Keep our authored normals (unless a group lacked them); let the build derive a tangent basis.
+	// Keep authored normals unless a group lacked them; let the build derive a tangent basis.
 	FStaticMeshSourceModel& SourceModel = ToStaticMeshAsset->GetSourceModel(0);
 	SourceModel.BuildSettings.bRecomputeNormals = bAnyGroupMissingNormals;
 	SourceModel.BuildSettings.bRecomputeTangents = true;
@@ -540,7 +541,6 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 
 	ToStaticMeshAsset->CommitMeshDescription(0);
 
-	// Copy collision if available.
 	if (UBodySetup* BodySetup = FromRealtimeMesh->GetBodySetup())
 	{
 		if (!ToStaticMeshAsset->GetBodySetup())
@@ -558,8 +558,8 @@ UStaticMesh* URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(URea
 	ToStaticMeshAsset->PostEditChange();
 	ToStaticMeshAsset->MarkPackageDirty();
 
-	UE_LOG(LogRealtimeMesh, Log, TEXT("CopyRealtimeMeshToStaticMesh: built static mesh with %d triangles across %d section group(s), %d material slot(s)"),
-		TotalTriangles, SectionGroups.Num(), NumSlots);
+	UE_LOG(LogRealtimeMesh, Log, TEXT("CopyRealtimeMeshToStaticMesh: built static mesh with %d triangles across %d buffer set(s), %d material slot(s)"),
+		TotalTriangles, BufferSets.Num(), NumSlots);
 
 	Outcome = ERealtimeMeshOutcomePins::Success;
 	return ToStaticMeshAsset;
@@ -574,9 +574,8 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 {
 	OutStreamSet = FRealtimeMeshStreamSet();
 
-	// NOTE: outside the editor this relies on StaticMesh CPU access; on a dedicated server
-	// render data may be stripped, so this path is not validated for that configuration (the
-	// bAllowCPUAccess check below is the only guard).
+	// Outside the editor this needs bAllowCPUAccess. Not validated on dedicated servers, where render
+	// data may be stripped.
 #if !WITH_EDITOR
 	if (InStaticMesh->bAllowCPUAccess == false)
 	{
@@ -599,7 +598,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 	}
 	
 #if WITH_EDITOR
-	// respect BuildScale build setting
 	const FMeshBuildSettings& LODBuildSettings = InStaticMesh->GetSourceModel(UseLODIndex).BuildSettings;
 	const FVector3d BuildScale = LODBuildSettings.BuildScale3D;
 #else
@@ -613,7 +611,7 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 	FStaticMeshLODResourcesMeshAdapter Adapter(LODResources);
 	Adapter.SetBuildScale(BuildScale, false);
 
-	// Copy vertices. LODMesh is dense so this should be 1-1
+	// LODMesh is dense, so vertices and triangles map 1-1.
 	const int32 VertexCount = Adapter.VertexCount();
 	PositionData.SetNumUninitialized(VertexCount);
 	for (int32 VertID = 0; VertID < VertexCount; VertID++)
@@ -622,7 +620,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 		PositionData.Set(VertID, Position);
 	}
 
-	// Copy triangles. LODMesh is dense so this should be 1-1 unless there is a duplicate tri or non-manifold edge (currently aborting in that case)
 	const int32 TriangleCount = Adapter.TriangleCount();
 	TriangleData.SetNumUninitialized(TriangleCount);
 	for (int32 TriID = 0; TriID < TriangleCount; TriID++)
@@ -631,7 +628,7 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 		TriangleData.Set(TriID, TIndex3<uint32>(Tri.A, Tri.B, Tri.C));
 	}
 	
-	// transfer sections to PolyGroups
+	// Each render section becomes a poly group.
 	if (Options.bWantPolyGroups)
 	{
 		TRealtimeMeshStreamBuilder<uint16> PolyGroupData(OutStreamSet.AddStream(FRealtimeMeshStreams::PolyGroups,
@@ -649,7 +646,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 		}
 	}
 
-	// copy tangents
 	if (Adapter.HasNormals() && Options.bWantTangents)
 	{
 		TRealtimeMeshStreamBuilder<TRealtimeMeshTangents<FVector4f>, TRealtimeMeshTangents<FPackedNormal>> TangentData(OutStreamSet.AddStream(FRealtimeMeshStreams::Tangents,
@@ -665,7 +661,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 		}
 	}
 
-	// copy UV layers
 	if (Adapter.HasUVs() && Options.bWantUVs && Adapter.NumUVLayers() > 0)
 	{
 		const int32 NumUVLayers = Adapter.NumUVLayers();
@@ -684,7 +679,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_RenderData(co
 		}
 	}
 
-	// copy colors
 	if ( Adapter.HasColors() && Options.bWantVertexColors )
 	{
 		TRealtimeMeshStreamBuilder<FColor> ColorData(OutStreamSet.AddStream(FRealtimeMeshStreams::Color,
@@ -721,8 +715,8 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_SourceData(co
 	const FStaticMeshSourceModel& SourceModel = InStaticMesh->GetSourceModel(UseLODIndex);
 	const FMeshBuildSettings& BuildSettings = SourceModel.BuildSettings;
 
-	// Bake normals/tangents per the LOD build settings so the result matches what the static mesh
-	// build would produce, recomputing into a local copy only when those settings actually demand it.
+	// Bake normals/tangents per the LOD build settings so the result matches the static mesh build;
+	// recompute into a local copy only when the settings demand it.
 	const bool bNeedsRecompute = BuildSettings.bRecomputeNormals || (BuildSettings.bRecomputeTangents && Options.bWantTangents);
 	FMeshDescription LocalSourceMeshCopy;
 	if (bNeedsRecompute)
@@ -762,9 +756,8 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_SourceData(co
 
 	const FVector3f BuildScale = FVector3f(BuildSettings.BuildScale3D);
 
-	// A StreamSet is per-vertex with indexed triangles, while a MeshDescription stores attributes
-	// per vertex-INSTANCE (a corner). Treat each vertex instance as one StreamSet vertex (instances
-	// are already shared/split exactly where attributes differ), and remap triangle corners to them.
+	// MeshDescription stores attributes per vertex INSTANCE (corner). Each instance becomes one StreamSet
+	// vertex (instances are already split exactly where attributes differ).
 	TArray<FVertexInstanceID> Instances;
 	Instances.Reserve(SourceMesh->VertexInstances().Num());
 	TMap<FVertexInstanceID, int32> InstanceToIndex;
@@ -790,7 +783,6 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_SourceData(co
 		PolyGroupToIndex.Add(PolygonGroupID, PolyGroupToIndex.Num());
 	}
 
-	// --- Per-vertex streams ---
 	TRealtimeMeshStreamBuilder<FVector3f> PositionData(OutStreamSet.AddStream(FRealtimeMeshStreams::Position, GetRealtimeMeshBufferLayout<FVector3f>()));
 	PositionData.SetNumUninitialized(NumVerts);
 	for (int32 VertID = 0; VertID < NumVerts; VertID++)
@@ -835,14 +827,12 @@ bool URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh_SourceData(co
 		for (int32 VertID = 0; VertID < NumVerts; VertID++)
 		{
 			const FVector4f C = InstanceColors[Instances[VertID]];
-			// MeshDescription instance colors are linear; the export side decodes the source
-			// FColor as sRGB (FLinearColor(FColor)), so re-encode with sRGB here to round-trip
-			// vertex colors symmetrically (ToFColor(true)).
+			// Instance colors are linear and the export side decodes FColor as sRGB, so re-encode as
+			// sRGB to round-trip.
 			ColorData.Set(VertID, FLinearColor(C.X, C.Y, C.Z, C.W).ToFColor(true));
 		}
 	}
 
-	// --- Triangles (+ poly groups) ---
 	TRealtimeMeshStreamBuilder<TIndex3<uint32>> TriangleData(OutStreamSet.AddStream(FRealtimeMeshStreams::Triangles, GetRealtimeMeshBufferLayout<TIndex3<uint32>>()));
 	TriangleData.SetNumUninitialized(NumTris);
 

@@ -31,11 +31,7 @@ namespace RealtimeMesh
 			FRealtimeMeshElementType(ERealtimeMeshDatumType::Int8Float, 4),
 			FRealtimeMeshElementTypeDetails(VET_PackedNormal, IET_None, PF_R8G8B8A8_SNORM, sizeof(FPackedNormal), alignof(FPackedNormal))
 		},
-		// NOTE (DUP-016): The normalized color mapping (VET_Color / PF_R8G8B8A8) is the effective
-		// UInt8x4 entry — TMap brace-init keeps the last write on a duplicate key. Two raw-integer
-		// variants for this same key (VET_UByte4 and VET_UByte4N, both PF_R8G8B8A8_UINT) were
-		// declared earlier and were shadowed dead entries; they have been removed. This survivor is
-		// pinned by the TypeRegistry characterization test.
+		// UInt8 x4 is normalized color (VET_Color / PF_R8G8B8A8), as in UE's color vertex buffer.
 		{
 			FRealtimeMeshElementType(ERealtimeMeshDatumType::UInt8, 4),
 			FRealtimeMeshElementTypeDetails(VET_Color, IET_None, PF_R8G8B8A8, sizeof(uint8) * 4, alignof(uint8))
@@ -86,11 +82,11 @@ namespace RealtimeMesh
 		},
 		{
 			FRealtimeMeshElementType(ERealtimeMeshDatumType::Int32, 2),
-			FRealtimeMeshElementTypeDetails(VET_None, IET_None, PF_Unknown, sizeof(int32), alignof(int32))
+			FRealtimeMeshElementTypeDetails(VET_None, IET_None, PF_Unknown, sizeof(int32) * 2, alignof(int32))
 		},
 		{
 			FRealtimeMeshElementType(ERealtimeMeshDatumType::Int32, 3),
-			FRealtimeMeshElementTypeDetails(VET_None, IET_None, PF_R32G32B32_SINT, sizeof(int32), alignof(int32))
+			FRealtimeMeshElementTypeDetails(VET_None, IET_None, PF_R32G32B32_SINT, sizeof(int32) * 3, alignof(int32))
 		},
 	};
 
@@ -121,6 +117,8 @@ namespace RealtimeMesh
 		case ERealtimeMeshDatumType::Double:
 			return "Double";
 
+		case ERealtimeMeshDatumType::Int8Float:
+			return "Int8Float";
 		case ERealtimeMeshDatumType::RGB10A2:
 			return "RGB10A2";
 
@@ -166,7 +164,7 @@ namespace RealtimeMesh
 		}
 	}
 
-	int32 FRealtimeMeshBufferLayoutUtilities::GetRealtimeMeshDatumTypeStride(ERealtimeMeshDatumType Datum)
+	int32 FRealtimeMeshBufferLayoutUtilities::GetRealtimeMeshDatumTypeAlignment(ERealtimeMeshDatumType Datum)
 	{
 		switch (Datum)
 		{
@@ -210,7 +208,7 @@ namespace RealtimeMesh
 
 	int32 FRealtimeMeshBufferLayoutUtilities::GetElementAlignment(const FRealtimeMeshElementType& ElementType)
 	{
-		return GetRealtimeMeshDatumTypeStride(ElementType.GetDatumType());
+		return GetRealtimeMeshDatumTypeAlignment(ElementType.GetDatumType());
 	}
 
 	FRealtimeMeshBufferMemoryLayout FRealtimeMeshBufferLayoutUtilities::GetBufferLayoutMemoryLayout(const FRealtimeMeshBufferLayout& BufferLayout)

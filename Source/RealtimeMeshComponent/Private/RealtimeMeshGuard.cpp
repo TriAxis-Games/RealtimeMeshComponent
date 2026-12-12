@@ -4,6 +4,10 @@
 
 #include "Data/RealtimeMeshData.h"
 #include "Data/RealtimeMeshShared.h"
+#include "RealtimeMeshUpdateDiagnostics.h"
+#include "RealtimeMeshLockChecks.h"
+
+#include <atomic>
 
 namespace RealtimeMesh
 {
@@ -11,21 +15,36 @@ namespace RealtimeMesh
 	{
 		static thread_local TMap<FRealtimeMeshGuard*, FRealtimeMeshGuardThreadState> ActiveThreadLocks;
 
-		// Zero-depth entries are kept alive across lock cycles to avoid per-cycle insert/remove
-		// churn, but a destroyed guard leaves a dead key behind. Cap how many entries a thread
-		// retains so workloads that churn through many transient meshes can't grow the TLS map
-		// without bound.
+		// Zero-depth entries are kept to avoid per-cycle insert/remove churn; this caps how many a thread
+		// retains so destroyed guards can't grow the map without bound.
 		constexpr int32 PersistentLockEntryBudget = 64;
+
+#if RMC_UPDATE_DIAGNOSTICS
+		static thread_local uint64 ThreadLockCount = 0;
+		FORCEINLINE void CountLock() { ++ThreadLockCount; }
+#else
+		FORCEINLINE void CountLock() { }
+#endif
+	}
+
+	uint64 Diagnostics::GetThreadGuardLockCount()
+	{
+#if RMC_UPDATE_DIAGNOSTICS
+		return Threading::Private::ThreadLockCount;
+#else
+		return 0;
+#endif
 	}
 	
 	void FRealtimeMeshGuard::ReadLock()
 	{
+		Threading::Private::CountLock();
 		Threading::Private::FRealtimeMeshGuardThreadState& State = Threading::Private::ActiveThreadLocks.FindOrAdd(this);
 		State.ReadDepth++;
 
 		const uint32 ThisThreadId = FPlatformTLS::GetCurrentThreadId();
 
-		// If we're already writing then don't attempt the lock, we already have exclusive access
+		// Skip the inner lock if this thread already holds the write lock.
 		if (CurrentWriterThreadId.Load() != ThisThreadId && State.ReadDepth == 1)
 		{
 			InnerLock.ReadLock();
@@ -34,6 +53,7 @@ namespace RealtimeMesh
 	
 	void FRealtimeMeshGuard::WriteLock()
 	{
+		Threading::Private::CountLock();
 		Threading::Private::FRealtimeMeshGuardThreadState& State = Threading::Private::ActiveThreadLocks.FindOrAdd(this);
 		State.WriteDepth++;
 		
@@ -41,7 +61,7 @@ namespace RealtimeMesh
 
 		if (CurrentWriterThreadId.Load() != ThisThreadId)
 		{
-			// Ensure we don't already own a read lock where we'd be trying to upgrade the lock
+			// Read->write upgrade isn't supported.
 			check(State.ReadDepth == 0);
 
 			InnerLock.WriteLock();
@@ -51,7 +71,6 @@ namespace RealtimeMesh
 	
 	void FRealtimeMeshGuard::ReadUnlock()
 	{
-		// Single lookup: resolve the TLS entry once rather than Contains()+FindChecked().
 		Threading::Private::FRealtimeMeshGuardThreadState* State = Threading::Private::ActiveThreadLocks.Find(this);
 		checkf(State != nullptr, TEXT("ReadUnlock called when the thread doesn't hold the lock."));
 		checkf(State->ReadDepth > 0, TEXT("ReadUnlock called when the thread doesn't hold the lock."));
@@ -64,9 +83,7 @@ namespace RealtimeMesh
 			InnerLock.ReadUnlock();
 		}
 
-		// The zero-depth entry is deliberately left in the map: removing it here and
-		// re-inserting it on the next lock is pure per-cycle churn, and IsRead/WriteLocked
-		// already treat a zero-depth entry as "not held". Evict only past the budget.
+		// Keep the zero-depth entry (treated as not held) unless past the budget.
 		if (State->ReadDepth == 0 && State->WriteDepth == 0 && Threading::Private::ActiveThreadLocks.Num() > Threading::Private::PersistentLockEntryBudget)
 		{
 			Threading::Private::ActiveThreadLocks.Remove(this);
@@ -79,7 +96,6 @@ namespace RealtimeMesh
 
 		if (CurrentWriterThreadId.Load() == ThisThreadId)
 		{
-			// Single lookup: resolve the TLS entry once rather than Contains()+FindChecked().
 			Threading::Private::FRealtimeMeshGuardThreadState* State = Threading::Private::ActiveThreadLocks.Find(this);
 			checkf(State != nullptr, TEXT("WriteUnlock called when the thread doesn't hold the lock."));
 			checkf(State->WriteDepth > 0, TEXT("WriteUnlock called when the thread doesn't hold the lock."));
@@ -90,14 +106,9 @@ namespace RealtimeMesh
 				CurrentWriterThreadId.Store(0);
 				InnerLock.WriteUnlock();
 
-				// Write->read downgrade (non-LIFO release): if this thread still holds read
-				// locks that were taken while it was the writer, they never actually acquired
-				// InnerLock.ReadLock() (the exclusive write lock covered them). Genuinely
-				// acquire the shared read lock now so the eventual ReadUnlock has real
-				// ownership and doesn't call FRWLock::ReadUnlock() without holding it (UB).
-				// This must happen after releasing the write lock: FRWLock (SRWLOCK /
-				// pthread_rwlock) does not permit the same thread to hold the write lock and
-				// then take a read lock, so an acquire-before-release would deadlock.
+				// Write->read downgrade: reads taken while writing never acquired the inner read lock, so
+				// acquire it now for the eventual ReadUnlock. Must come after the write unlock, since
+				// FRWLock can't be read-locked by the thread holding its write lock (deadlock).
 				if (State->ReadDepth > 0)
 				{
 					InnerLock.ReadLock();
@@ -118,8 +129,7 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshGuard::IsWriteLocked()
 	{
-		// Query only: use Find so we never insert a zero-depth TLS entry for a guard this
-		// thread doesn't currently hold (FindOrAdd would leave dangling keys behind).
+		// Find, not FindOrAdd, so queries never insert TLS entries.
 		const Threading::Private::FRealtimeMeshGuardThreadState* State = Threading::Private::ActiveThreadLocks.Find(this);
 		const uint32 ThisThreadId = FPlatformTLS::GetCurrentThreadId();
 		return State != nullptr && State->WriteDepth > 0 && CurrentWriterThreadId.Load() == ThisThreadId;
@@ -127,7 +137,6 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshGuard::IsReadLocked()
 	{
-		// Query only: use Find so we never insert a zero-depth TLS entry (see IsWriteLocked).
 		const Threading::Private::FRealtimeMeshGuardThreadState* State = Threading::Private::ActiveThreadLocks.Find(this);
 		const uint32 ThisThreadId = FPlatformTLS::GetCurrentThreadId();
 		return State != nullptr && (State->ReadDepth > 0 || (State->WriteDepth > 0 && CurrentWriterThreadId.Load() == ThisThreadId));
@@ -180,4 +189,36 @@ namespace RealtimeMesh
 	FRealtimeMeshScopeGuardReadCheck::FRealtimeMeshScopeGuardReadCheck(const FRealtimeMeshContextRef& Context): FRealtimeMeshScopeGuardReadCheck(Context->GetGuard())
 	{
 	}
+
+#if RMC_LOCK_CONTEXT_CHECKS
+	namespace Private
+	{
+		namespace
+		{
+			std::atomic<uint64> GLockContextMisuseCount{ 0 };
+			thread_local int32 GExpectLockContextMisuseDepth = 0;
+		}
+
+		bool NoteLockContextMisuse()
+		{
+			GLockContextMisuseCount.fetch_add(1, std::memory_order_relaxed);
+			return GExpectLockContextMisuseDepth == 0;
+		}
+
+		uint64 GetLockContextMisuseCount()
+		{
+			return GLockContextMisuseCount.load(std::memory_order_relaxed);
+		}
+
+		FScopedExpectLockContextMisuse::FScopedExpectLockContextMisuse()
+		{
+			++GExpectLockContextMisuseDepth;
+		}
+
+		FScopedExpectLockContextMisuse::~FScopedExpectLockContextMisuse()
+		{
+			--GExpectLockContextMisuseDepth;
+		}
+	}
+#endif
 }

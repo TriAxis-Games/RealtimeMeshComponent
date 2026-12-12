@@ -9,9 +9,8 @@
 class URealtimeMeshSimple;
 
 /**
- * Four demonstrations of authoring per-vertex colors: a rainbow grid, an RGB
- * corner-colored box, a radial gradient disc, and a height-gradient cylinder.
- * Use a vertex-color-aware material to see the results.
+ * Per-vertex colors four ways: a rainbow grid, an RGB-cornered box, a radial gradient
+ * disc and a height-gradient cylinder. Needs a material that uses vertex color.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_VertexColors : public ARealtimeMeshExampleActor
@@ -22,7 +21,7 @@ public:
 	ARealtimeMeshExample_Simple_VertexColors();
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 
 private:
 	void CreateRainbowGrid(URealtimeMeshSimple* RealtimeMesh, const FVector3f& Offset);

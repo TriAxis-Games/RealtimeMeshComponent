@@ -1,34 +1,80 @@
 // Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "Data/RealtimeMeshUpdateBuilder.h"
+#include "RealtimeMeshLockChecks.h"
 #include "RealtimeMeshComponentModule.h"
 #include "RenderingThread.h"
+#include "Async/Async.h"
+#include "Data/RealtimeMeshData.h"
+#include "Logging/MessageLog.h"
 
 #define LOCTEXT_NAMESPACE "RealtimeMesh"
 
 namespace RealtimeMesh
 {
+	namespace
+	{
+		bool AreBoundsEqual(const TOptional<FBoxSphereBounds3f>& A, const TOptional<FBoxSphereBounds3f>& B)
+		{
+			if (A.IsSet() != B.IsSet())
+			{
+				return false;
+			}
+			return !A.IsSet() || (A->Origin == B->Origin && A->BoxExtent == B->BoxExtent && A->SphereRadius == B->SphereRadius);
+		}
+
+		void BroadcastBoundsChangedOnGameThread(const FRealtimeMeshContextRef& Context)
+		{
+			if (IsInGameThread())
+			{
+				Context->OnBoundsChanged().Broadcast();
+				return;
+			}
+
+			AsyncTask(ENamedThreads::GameThread, [ContextWeak = Context.ToWeakPtr()]()
+			{
+				if (const FRealtimeMeshContextPtr Pinned = ContextWeak.Pin())
+				{
+					Pinned->OnBoundsChanged().Broadcast();
+				}
+			});
+		}
+	}
+
 	FRealtimeMeshAccessContext::FRealtimeMeshAccessContext(const TSharedRef<const FRealtimeMesh>& InMesh)
-		: ReadGuard(InMesh->GetContext()->GetGuard())
+		: FRealtimeMeshLockContext(InMesh->GetContext()->GetGuard(), ERealtimeMeshLockMode::Read)
+		, ReadGuard(InMesh->GetContext()->GetGuard())
 		, Resources(InMesh->GetContext())
 	{ }
 
 	FRealtimeMeshAccessContext::FRealtimeMeshAccessContext(const FRealtimeMeshContextRef& InResources)
-		: ReadGuard(InResources->GetGuard())
+		: FRealtimeMeshLockContext(InResources->GetGuard(), ERealtimeMeshLockMode::Read)
+		, ReadGuard(InResources->GetGuard())
 		, Resources(InResources)
 	{ }
 
 	FRealtimeMeshUpdateContext::FRealtimeMeshUpdateContext(const TSharedRef<FRealtimeMesh>& InMesh)
-		: WriteGuard(InMesh->GetContext()->GetGuard())
-		, ProxyBuilder(!InMesh->GetRenderProxy().IsValid())
-		, Resources(InMesh->GetContext())
-		, UpdateState(Resources->CreateUpdateState())
-		, bCommitted(false)
+		: FRealtimeMeshUpdateContext(InMesh->GetContext(), InMesh)
 	{
 	}
 
+	// The owner can be gone already; the context then applies nothing (see GetState) and Commit resolves NoProxy.
 	FRealtimeMeshUpdateContext::FRealtimeMeshUpdateContext(const FRealtimeMeshContextRef& InResources)
-		: FRealtimeMeshUpdateContext(InResources->GetOwner().ToSharedRef()) { }
+		: FRealtimeMeshUpdateContext(InResources, InResources->GetOwner())
+	{
+	}
+
+	FRealtimeMeshUpdateContext::FRealtimeMeshUpdateContext(const FRealtimeMeshContextRef& InResources, const FRealtimeMeshPtr& InMesh)
+		: FRealtimeMeshLockContext(InResources->GetGuard(), ERealtimeMeshLockMode::Write)
+		, WriteGuard(InResources->GetGuard())
+		, ProxyBuilder(!InMesh.IsValid() || !InMesh->GetRenderProxy().IsValid())
+		, Resources(InResources)
+		, UpdateState(InMesh.IsValid() ? InMesh->CreateUpdateState() : MakeShared<FRealtimeMeshUpdateState>())
+		, bCommitted(false)
+		, BoundsAtStart(InMesh.IsValid() ? InMesh->GetLocalBounds(*this) : TOptional<FBoxSphereBounds3f>())
+		, bStateFromOwner(InMesh.IsValid())
+	{
+	}
 
 	FRealtimeMeshUpdateContext::~FRealtimeMeshUpdateContext()
 	{
@@ -40,9 +86,8 @@ namespace RealtimeMesh
 
 	FRHICommandList& FRealtimeMeshUpdateContext::GetRHICmdList()
 	{
-		// Lazy creation: the command list is only allocated the first time something needs
-		// to record onto it (async buffer creation). Config-only updates never get here and
-		// so never pay for a command list or its submission.
+		CheckNotCommitted();
+		// Lazy, so config-only updates never pay for a command list or its submission.
 		if (!RHICmdList.IsValid())
 		{
 			RHICmdList = MakeUnique<FRHICommandList>();
@@ -53,7 +98,7 @@ namespace RealtimeMesh
 
 	TFuture<ERealtimeMeshProxyUpdateStatus> FRealtimeMeshUpdateContext::Commit()
 	{
-		bCommitted = true;
+		CheckNotCommitted();
 
 		auto SendCmdListIfReady = [&]()
 		{
@@ -73,20 +118,46 @@ namespace RealtimeMesh
 		{
 			Mesh->FinalizeUpdate(*this);
 
-			// Write lock still held, committing thread. Subscribers copy dirty state out
-			// and defer real work (see FRealtimeMeshUpdateCommittedEvent contract).
+			// Write lock still held: subscribers copy dirty state out and defer real work.
 			Resources->OnUpdateCommitted().Broadcast(*this);
 
 			SendCmdListIfReady();
-			return ProxyBuilder.Commit(Mesh.ToSharedRef());
+
+			const bool bProxyIgnored = !ProxyBuilder.IsValid();
+			TFuture<ERealtimeMeshProxyUpdateStatus> Result = bProxyIgnored
+				? MakeFulfilledPromise<ERealtimeMeshProxyUpdateStatus>(ERealtimeMeshProxyUpdateStatus::NoProxy).GetFuture()
+				: ProxyBuilder.Commit(Mesh.ToSharedRef());
+
+			const TOptional<FBoxSphereBounds3f> NewBounds = Mesh->GetLocalBounds(*this);
+			const bool bBoundsChanged = !AreBoundsEqual(BoundsAtStart, NewBounds);
+
+			bCommitted = true;
+
+			// Release this context's lock first; the handlers run on the game thread.
+			WriteGuard.Unlock();
+			ClearLockMode();
+			if (bBoundsChanged)
+			{
+				BroadcastBoundsChangedOnGameThread(Resources);
+			}
+			return Result;
 		}
 
 		SendCmdListIfReady();
+		bCommitted = true;
 		return MakeFulfilledPromise<ERealtimeMeshProxyUpdateStatus>(ERealtimeMeshProxyUpdateStatus::NoProxy).GetFuture();
 	}
 
 
-	// -------- FRealtimeMeshTaskBuilderBase --------
+	namespace
+	{
+		// The task is skipped; the commit's other tasks still apply.
+		void LogMissingElement(const TCHAR* ElementType, const FString& Key, const FText& MessageFormat)
+		{
+			UE_LOG(LogRealtimeMesh, Error, TEXT("Failed to find %s %s"), ElementType, *Key);
+			FMessageLog("RealtimeMesh").Error(FText::Format(MessageFormat, FText::FromString(Key)));
+		}
+	}
 
 	void FRealtimeMeshTaskBuilderBase::RunTasks(FRealtimeMeshLockContext& LockContext, const FRealtimeMesh& Mesh)
 	{
@@ -94,8 +165,7 @@ namespace RealtimeMesh
 		{
 			Task(LockContext, Mesh);
 		}
-		// Clear the queue so a subsequent Execute/Commit on the same builder
-		// doesn't re-run tasks that already applied.
+		// Cleared so a later Execute/Commit on the same builder doesn't re-run applied tasks.
 		Tasks.Empty();
 	}
 
@@ -110,65 +180,51 @@ namespace RealtimeMesh
 		{
 			const FRealtimeMeshLODPtr LOD = Mesh.GetLOD(LockContext, LODKey);
 
-			if (ensure(LOD.IsValid()))
+			if (LOD.IsValid())
 			{
 				Func(LockContext, *LOD.Get());
 			}
 			else
 			{
-				UE_LOG(LogRealtimeMesh, Error, TEXT("Failed to find LOD %s"), *LODKey.ToString());
-
-				FMessageLog("RealtimeMesh").Error(
-				FText::Format(LOCTEXT("RealtimeMeshTaskBuilder_LODTask", "RealtimeMeshTaskBuilder_LODTask: Failed to find LOD {0}"),
-					FText::FromString(LODKey.ToString())));
+				LogMissingElement(TEXT("LOD"), LODKey.ToString(), LOCTEXT("RealtimeMeshTaskBuilder_LODTask", "RealtimeMeshTaskBuilder_LODTask: Failed to find LOD {0}"));
 			}
 		});
 	}
 
-	void FRealtimeMeshTaskBuilderBase::AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshBufferSet&)>&& Function)
+	void FRealtimeMeshTaskBuilderBase::AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshBufferSet&)>&& Function)
 	{
-		AddLODTask(SectionGroupKey.LOD(), [SectionGroupKey, Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLOD& LOD)
+		AddLODTask(BufferSetKey.LOD(), [BufferSetKey, Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLOD& LOD)
 		{
-			const FRealtimeMeshSectionGroupPtr SectionGroup = LOD.GetSectionGroup(LockContext, SectionGroupKey);
+			const FRealtimeMeshBufferSetPtr BufferSet = LOD.GetBufferSet(LockContext, BufferSetKey);
 
-			if (ensure(SectionGroup.IsValid()))
+			if (BufferSet.IsValid())
 			{
-				Func(LockContext, *SectionGroup.Get());
+				Func(LockContext, *BufferSet.Get());
 			}
 			else
 			{
-				UE_LOG(LogRealtimeMesh, Error, TEXT("Failed to find SectionGroup %s"), *SectionGroupKey.ToString());
-
-				FMessageLog("RealtimeMesh").Error(
-				FText::Format(LOCTEXT("RealtimeMeshTaskBuilder_SectionGroupTask", "RealtimeMeshTaskBuilder_SectionGroupTask: Failed to find SectionGroup {0}"),
-					FText::FromString(SectionGroupKey.ToString())));
+				LogMissingElement(TEXT("BufferSet"), BufferSetKey.ToString(), LOCTEXT("RealtimeMeshTaskBuilder_BufferSetTask", "RealtimeMeshTaskBuilder_BufferSetTask: Failed to find BufferSet {0}"));
 			}
 		});
 	}
 
 	void FRealtimeMeshTaskBuilderBase::AddSectionTask(const FRealtimeMeshSectionKey& SectionKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshSection&)>&& Function)
 	{
-		AddSectionGroupTask(SectionKey.SectionGroup(), [SectionKey, Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& SectionGroup)
+		AddBufferSetTask(SectionKey.BufferSet(), [SectionKey, Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& BufferSet)
 		{
-			const FRealtimeMeshSectionPtr Section = SectionGroup.GetSection(LockContext, SectionKey);
+			const FRealtimeMeshSectionPtr Section = BufferSet.GetSection(LockContext, SectionKey);
 
-			if (ensure(Section.IsValid()))
+			if (Section.IsValid())
 			{
 				Func(LockContext, *Section.Get());
 			}
 			else
 			{
-				UE_LOG(LogRealtimeMesh, Error, TEXT("Failed to find Section %s"), *SectionKey.ToString());
-
-				FMessageLog("RealtimeMesh").Error(
-				FText::Format(LOCTEXT("RealtimeMeshTaskBuilder_Section", "RealtimeMeshTaskBuilder_Section: Failed to find Section {0}"),
-					FText::FromString(SectionKey.ToString())));
+				LogMissingElement(TEXT("Section"), SectionKey.ToString(), LOCTEXT("RealtimeMeshTaskBuilder_Section", "RealtimeMeshTaskBuilder_Section: Failed to find Section {0}"));
 			}
 		});
 	}
 
-
-	// -------- FRealtimeMeshAccessor --------
 
 	void FRealtimeMeshAccessor::Execute(const TSharedRef<const FRealtimeMesh>& Mesh)
 	{
@@ -177,20 +233,14 @@ namespace RealtimeMesh
 	}
 
 
-	// -------- FRealtimeMeshUpdateBuilder --------
-	//
-	// Write-flavored Add*Task overloads each wrap the caller's mutable-task
-	// into the base's `void(FRealtimeMeshLockContext&, const FRealtimeMesh&)`
-	// shape. The runtime casts (LockContext -> UpdateContext, const Element ->
-	// mutable Element) are safe: Commit always constructs an UpdateContext
-	// (the static_cast target), and the const-narrowing at the base layer is
-	// purely a signature-unification trick — the underlying element
-	// shared_ptr is mutable regardless of how it was navigated.
+	// These casts are safe: Commit always passes an FRealtimeMeshUpdateContext, and the elements
+	// are mutable objects that the base task signature merely views as const.
 
 	void FRealtimeMeshUpdateBuilder::AddMeshTask(TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMesh&)>&& Function)
 	{
 		FRealtimeMeshTaskBuilderBase::AddMeshTask([Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMesh& Mesh)
 		{
+			RMC_CHECK_LOCK_CONTEXT(LockContext, Mesh.GetContext()->GetGuard(), ERealtimeMeshLockMode::Write);
 			Func(static_cast<FRealtimeMeshUpdateContext&>(LockContext), const_cast<FRealtimeMesh&>(Mesh));
 		});
 	}
@@ -203,11 +253,11 @@ namespace RealtimeMesh
 		});
 	}
 
-	void FRealtimeMeshUpdateBuilder::AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMeshBufferSet&)>&& Function)
+	void FRealtimeMeshUpdateBuilder::AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMeshBufferSet&)>&& Function)
 	{
-		FRealtimeMeshTaskBuilderBase::AddSectionGroupTask(SectionGroupKey, [Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& SectionGroup)
+		FRealtimeMeshTaskBuilderBase::AddBufferSetTask(BufferSetKey, [Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& BufferSet)
 		{
-			Func(static_cast<FRealtimeMeshUpdateContext&>(LockContext), const_cast<FRealtimeMeshBufferSet&>(SectionGroup));
+			Func(static_cast<FRealtimeMeshUpdateContext&>(LockContext), const_cast<FRealtimeMeshBufferSet&>(BufferSet));
 		});
 	}
 

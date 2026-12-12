@@ -16,11 +16,10 @@ enum class ERealtimeMeshExampleCollisionMode : uint8
 };
 
 /**
- * Demonstrates the two collision setups on URealtimeMeshSimple. Switch CollisionMode
- * in the details panel:
- *  - Simple:  build a floor and give it a FRealtimeMeshSimpleGeometry box shape.
- *  - Complex: build a stepped platform and enable complex-as-simple collision so the
- *             collision follows the rendered triangles exactly.
+ * The two collision setups on URealtimeMeshSimple, chosen with CollisionMode:
+ *  - Simple:  a floor with a FRealtimeMeshSimpleGeometry box shape.
+ *  - Complex: a stepped platform using complex-as-simple collision, which follows
+ *             the rendered triangles exactly.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_Collision : public ARealtimeMeshExampleActor
@@ -34,7 +33,7 @@ public:
 	ERealtimeMeshExampleCollisionMode CollisionMode = ERealtimeMeshExampleCollisionMode::Simple;
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 
 private:
 	void BuildSimpleCollision();

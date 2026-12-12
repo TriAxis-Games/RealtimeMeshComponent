@@ -2,6 +2,8 @@
 
 #include "RealtimeMeshExamples.h"
 
+DEFINE_LOG_CATEGORY(LogRealtimeMeshExamples);
+
 void FRealtimeMeshExamplesModule::StartupModule()
 {
     

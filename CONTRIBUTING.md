@@ -13,7 +13,7 @@ reproduction where possible.
 
 - Keep changes focused: one fix or feature per pull request.
 - Match the surrounding code style and conventions of the module you touch.
-- Public API compatibility is a hard requirement — breaking changes to
+- Public API compatibility is a hard requirement. Breaking changes to
   existing public headers need discussion in an issue first.
 - Note in the PR description which engine versions you built/tested against.
 
@@ -30,7 +30,7 @@ repository, you agree that:
    to submit it under these terms.
 2. You grant TriAxis Games, L.L.C. a perpetual, worldwide, non-exclusive,
    royalty-free, irrevocable license to use, reproduce, modify, sublicense,
-   and distribute your contribution as part of the Realtime Mesh Component —
+   and distribute your contribution as part of the Realtime Mesh Component,
    including under the MIT License in the Core edition and under the
    proprietary license of the commercial Pro edition.
 3. You retain copyright to your contribution; this agreement is a license

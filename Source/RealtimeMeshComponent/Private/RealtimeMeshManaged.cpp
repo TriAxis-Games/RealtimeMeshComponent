@@ -1,6 +1,8 @@
 // Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "RealtimeMeshManaged.h"
+#include "RealtimeMeshLockChecks.h"
+#include "Core/RealtimeMeshEngineCompat.h"
 
 #include "RealtimeMeshComponent.h"
 #include "RealtimeMeshCore.h"
@@ -13,6 +15,11 @@
 #include "Data/RealtimeMeshUpdateBuilder.h"
 #include "RenderProxy/RealtimeMeshProxy.h"
 #include "Logging/MessageLog.h"
+#include "RealtimeMeshUpdateDiagnostics.h"
+#include "RealtimeMeshCollisionInternal.h"
+#include "PhysicsEngine/PhysicsSettings.h"
+
+#include <atomic>
 
 #define LOCTEXT_NAMESPACE "RealtimeMeshManaged"
 
@@ -20,6 +27,124 @@ using namespace RealtimeMesh;
 
 namespace RealtimeMesh
 {
+	namespace
+	{
+		// What a buffer set's collision is made from, besides its stream data: the sections that have collision, in
+		// the order they are read, with what each contributes.
+		struct FCollisionSectionEntry
+		{
+			FRealtimeMeshSectionKey Key;
+			int32 MaterialSlot;
+			FRealtimeMeshStreamRange StreamRange;
+
+			bool operator==(const FCollisionSectionEntry& Other) const
+			{
+				return Key == Other.Key && MaterialSlot == Other.MaterialSlot && StreamRange == Other.StreamRange;
+			}
+		};
+		using FCollisionSignature = TArray<FCollisionSectionEntry, TInlineAllocator<2>>;
+
+		FCollisionSignature MakeCollisionSignature(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& BufferSet)
+		{
+			FCollisionSignature Signature;
+			BufferSet.ProcessSectionsAs<FRealtimeMeshSectionManaged>(LockContext, [&](const FRealtimeMeshSectionManaged& Section)
+			{
+				if (Section.HasCollision(LockContext))
+				{
+					Signature.Add({ Section.GetKey(LockContext), Section.GetConfig(LockContext).MaterialSlot, Section.GetStreamRange(LockContext) });
+				}
+			});
+			return Signature;
+		}
+
+#if RMC_COLLISION_TEST_HOOKS
+		FCriticalSection GRebuildCookHookLock;
+		TFunction<void(const FRealtimeMeshManaged&)> GRebuildCookHook;
+		std::atomic<bool> GHasRebuildCookHook{ false };
+
+		void RunRebuildCookHook(const FRealtimeMeshManaged& Mesh)
+		{
+			if (!GHasRebuildCookHook.load(std::memory_order_relaxed))
+			{
+				return;
+			}
+			TFunction<void(const FRealtimeMeshManaged&)> Hook;
+			{
+				FScopeLock Lock(&GRebuildCookHookLock);
+				Hook = GRebuildCookHook;
+			}
+			if (Hook)
+			{
+				Hook(Mesh);
+			}
+		}
+#endif
+	}
+
+#if RMC_COLLISION_TEST_HOOKS
+	void CollisionInternal::SetRebuildCookHookForTests(TFunction<void(const FRealtimeMeshManaged&)> Hook)
+	{
+		FScopeLock Lock(&GRebuildCookHookLock);
+		GHasRebuildCookHook.store(static_cast<bool>(Hook), std::memory_order_relaxed);
+		GRebuildCookHook = MoveTemp(Hook);
+	}
+#endif
+
+	/**
+	 * Complex collision from LOD 0's buffer sets is one triangle mesh per buffer set (one shape each in the body), so a
+	 * rebuild reads and cooks again only the buffer sets that changed and reuses the others' cooked meshes.
+	 */
+	struct FRealtimeMeshManagedCollisionState
+	{
+		struct FCookedBufferSet
+		{
+			FCollisionSignature Signature;
+			TSharedPtr<FRealtimeMeshCookedTriMeshData> Cooked;
+			bool bWithUVs = false;
+		};
+
+		// Guards the members below except bRebuildInFlight. Taken while holding the mesh lock, never the other way round.
+		FCriticalSection Lock;
+
+		// Buffer sets of LOD 0 whose stream data changed since the last rebuild read them.
+		TSet<FRealtimeMeshBufferSetKey> DirtyBufferSets;
+		// Every buffer set is read again at the next rebuild.
+		bool bAllDirty = true;
+		// The collision sections of every buffer set the newest rebuild read, to tell when a section's collision
+		// changes without its streams changing (removed, another material slot).
+		TMap<FRealtimeMeshBufferSetKey, FCollisionSignature> Extracted;
+		// Cooked collision of the buffer sets read by finished rebuilds.
+		TMap<FRealtimeMeshBufferSetKey, FCookedBufferSet> Cooked;
+
+		// One rebuild runs at a time; requests made meanwhile wait in PendingCollisionPromise. Guarded by the mesh lock.
+		bool bRebuildInFlight = false;
+
+#if RMC_COLLISION_TEST_HOOKS
+		struct FStats
+		{
+			std::atomic<int32> RebuildsStarted{ 0 };
+			std::atomic<int32> RebuildsApplied{ 0 };
+			std::atomic<int32> RebuildsDiscarded{ 0 };
+			std::atomic<int32> BufferSetsRead{ 0 };
+			std::atomic<int32> TriangleMeshesCooked{ 0 };
+		};
+		FStats Stats;
+#define RMC_COLLISION_STAT(State, Name, Count) ((State).Stats.Name += (Count))
+#else
+#define RMC_COLLISION_STAT(State, Name, Count) ((void)0)
+#endif
+
+		void InvalidateAll()
+		{
+			FScopeLock ScopeLock(&Lock);
+			bAllDirty = true;
+			DirtyBufferSets.Reset();
+			Extracted.Reset();
+			Cooked.Reset();
+		}
+	};
+
+
 	// -------- FRealtimeMeshSectionManaged --------
 
 	FRealtimeMeshSectionManaged::FRealtimeMeshSectionManaged(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshSectionKey& InKey)
@@ -30,6 +155,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSectionManaged::SetShouldCreateCollision(FRealtimeMeshUpdateContext& UpdateContext, bool bNewShouldCreateMeshCollision)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		if (bShouldCreateMeshCollision != bNewShouldCreateMeshCollision)
 		{
 			bShouldCreateMeshCollision = bNewShouldCreateMeshCollision;
@@ -46,6 +172,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSectionManaged::Reset(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		FRealtimeMeshSection::Reset(UpdateContext);
 		bShouldCreateMeshCollision = false;
 		MarkCollisionDirty(UpdateContext);
@@ -53,27 +180,25 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshSectionManaged::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		FRealtimeMeshSection::FinalizeUpdate(UpdateContext);
 
 		auto& State = UpdateContext.GetState();
-		bool bStreamsUpdated = State.StreamDirtyTree.HasDirtyStreams(Key);
+		// Bounds come from the positions in the section's vertex range; collision also from the triangles and the
+		// TexCoords (UV from hit results).
+		bool bPositionsUpdated = false;
 		bool bCollisionStreamsUpdated = false;
-		if (bStreamsUpdated)
+		if (State.StreamDirtyTree.HasDirtyStreams(Key))
 		{
 			const auto& StreamsUpdated = State.StreamDirtyTree.GetDirtyStreams(Key);
-			bStreamsUpdated = StreamsUpdated.Contains(FRealtimeMeshStreams::Position) || StreamsUpdated.Contains(FRealtimeMeshStreams::Triangles);
-			// Collision extraction also consumes TexCoords (UV-from-hit-results support), so a
-			// UV-only edit must still re-cook collision even though it cannot affect bounds.
-			bCollisionStreamsUpdated = bStreamsUpdated || StreamsUpdated.Contains(FRealtimeMeshStreams::TexCoords);
+			bPositionsUpdated = StreamsUpdated.Contains(FRealtimeMeshStreams::Position);
+			bCollisionStreamsUpdated = bPositionsUpdated || StreamsUpdated.Contains(FRealtimeMeshStreams::Triangles) || StreamsUpdated.Contains(FRealtimeMeshStreams::TexCoords);
 		}
 
 		const bool bStreamRangeUpdated = State.StreamRangeDirtyTree.IsDirty(Key);
 
-		// Collision re-cook is driven from the actual data that feeds it — the position/triangle/
-		// texcoord stream content or the section's stream range — rather than unconditionally on
-		// every UpdateStreamRange. Only collision-enabled sections flag the group dirty, so
-		// collision-free meshes updated per frame no longer re-cook, while genuine geometry changes
-		// (including same-range content edits) still do.
+		// Only re-cook when data feeding collision changed, and only for collision-enabled sections,
+		// so collision-free meshes updated every frame don't re-cook.
 		if (bShouldCreateMeshCollision && (bCollisionStreamsUpdated || bStreamRangeUpdated))
 		{
 			MarkCollisionDirty(UpdateContext);
@@ -84,16 +209,16 @@ namespace RealtimeMesh
 			return;
 		}
 
-		if (!State.BoundsDirtyTree.IsDirty(Key) && !bStreamsUpdated && !bStreamRangeUpdated)
+		if (!State.BoundsDirtyTree.IsDirty(Key) && !bPositionsUpdated && !bStreamRangeUpdated)
 		{
 			return;
 		}
 
 		TOptional<FBoxSphereBounds3f> LocalBounds;
 
-		if (const auto SectionGroup = GetSectionGroupAs<FRealtimeMeshBufferSetManaged>(UpdateContext))
+		if (const auto BufferSet = GetBufferSetAs<FRealtimeMeshBufferSetManaged>(UpdateContext))
 		{
-			const FRealtimeMeshStream* Stream = SectionGroup->GetStream(UpdateContext, FRealtimeMeshStreams::Position);
+			const FRealtimeMeshStream* Stream = BufferSet->GetStream(UpdateContext, FRealtimeMeshStreams::Position);
 			const FRealtimeMeshStreamRange SectionStreamRange = GetStreamRange(UpdateContext);
 			if (Stream && SectionStreamRange.NumVertices() > 0 && SectionStreamRange.GetMaxVertex() < Stream->Num())
 			{
@@ -106,19 +231,41 @@ namespace RealtimeMesh
 		}
 
 		UpdateCalculatedBounds(UpdateContext, LocalBounds);
-		State.BoundsDirtyTree.Flag(Key.SectionGroup());
+		State.BoundsDirtyTree.Flag(Key.BufferSet());
 	}
 
 	void FRealtimeMeshSectionManaged::MarkCollisionDirty(FRealtimeMeshUpdateContext& UpdateContext) const
 	{
-		UpdateContext.GetState<FRealtimeMeshManagedUpdateState>().CollisionGroupDirtySet.Flag(GetKey(UpdateContext).SectionGroup());
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		UpdateContext.GetState<FRealtimeMeshManagedUpdateState>().CollisionGroupDirtySet.Flag(GetKey(UpdateContext).BufferSet());
 	}
 
 
 	// -------- FRealtimeMeshBufferSetManaged --------
 
+	namespace
+	{
+		// For a Position update on a buffer set with PositionPrev: the positions about to be replaced
+		// (empty if there were none), to become PositionPrev. Unset otherwise.
+		TOptional<FRealtimeMeshStream> MoveOutPositionsForPrevious(FRealtimeMeshStreamSet& Streams, const FRealtimeMeshStreamKey& StreamKey)
+		{
+			TOptional<FRealtimeMeshStream> OldPositions;
+			if (StreamKey == FRealtimeMeshStreams::Position && Streams.Contains(FRealtimeMeshStreams::PositionPrev))
+			{
+				OldPositions.Emplace();
+				// Copies the positions only if an upload still shares them.
+				if (FRealtimeMeshStream* Old = Streams.Find(FRealtimeMeshStreams::Position))
+				{
+					OldPositions.GetValue() = MoveTemp(*Old);
+				}
+			}
+			return OldPositions;
+		}
+	}
+
 	FRealtimeMeshStreamRange FRealtimeMeshBufferSetManaged::GetValidStreamRange(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		FRealtimeMeshStreamRange StreamRange;
 
 		if (const FRealtimeMeshStream* Stream = Streams.Find(FRealtimeMeshStreams::Position))
@@ -136,24 +283,143 @@ namespace RealtimeMesh
 
 	const FRealtimeMeshStream* FRealtimeMeshBufferSetManaged::GetStream(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshStreamKey StreamKey) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return Streams.Find(StreamKey);
 	}
 
 	void FRealtimeMeshBufferSetManaged::CreateOrUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream)
 	{
-		Streams.AddStream(Stream);
-		FRealtimeMeshBufferSet::CreateOrUpdateStream(UpdateContext, MoveTemp(Stream));
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+		if (StreamKey == FRealtimeMeshStreams::PositionPrev && HasMaintainedPreviousPositions())
+		{
+			return;
+		}
+
+		TOptional<FRealtimeMeshStream> OldPositions = MoveOutPositionsForPrevious(Streams, StreamKey);
+
+		Streams.AddStream(MoveTemp(Stream));
+		UploadStream(UpdateContext, StreamKey, Streams.Share(StreamKey).ToSharedRef());
+		UpdateContext.GetState().StreamDirtyTree.Flag(Key, StreamKey);
+
+		if (OldPositions.IsSet())
+		{
+			TakePreviousPositions(UpdateContext, MoveTemp(OldPositions.GetValue()), false);
+		}
 	}
 
 	void FRealtimeMeshBufferSetManaged::FastUpdateStream(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& Stream, const FInt32Range& ElementRange)
 	{
-		Streams.AddStream(Stream);
-		FRealtimeMeshBufferSet::FastUpdateStream(UpdateContext, MoveTemp(Stream), ElementRange);
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+		if (StreamKey == FRealtimeMeshStreams::PositionPrev && HasMaintainedPreviousPositions())
+		{
+			return;
+		}
+
+		TOptional<FRealtimeMeshStream> OldPositions = MoveOutPositionsForPrevious(Streams, StreamKey);
+
+		Streams.AddStream(MoveTemp(Stream));
+		CommitStreamEdit(UpdateContext, StreamKey, ElementRange);
+
+		if (OldPositions.IsSet())
+		{
+			TakePreviousPositions(UpdateContext, MoveTemp(OldPositions.GetValue()), true);
+		}
+	}
+
+	void FRealtimeMeshBufferSetManaged::TakePreviousPositions(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshStream&& OldPositions, bool bInPlace)
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
+		const FRealtimeMeshStream* Positions = AsConst(Streams).Find(FRealtimeMeshStreams::Position);
+		if (!Positions || !Streams.Contains(FRealtimeMeshStreams::PositionPrev))
+		{
+			return;
+		}
+
+		const bool bSameShape = OldPositions.Num() == Positions->Num() && OldPositions.GetLayout() == Positions->GetLayout();
+		FRealtimeMeshStream Previous;
+		if (bSameShape)
+		{
+			Previous = MoveTemp(OldPositions);
+		}
+		else
+		{
+			Previous = *Positions;
+		}
+		Previous.SetStreamKey(FRealtimeMeshStreams::PositionPrev);
+		Streams.AddStream(MoveTemp(Previous));
+
+		// The upload shares the CPU copy's rows. Not a GPU copy of the replaced position buffer: D3D12 can sub-allocate
+		// both from one resource, and its CopyBufferRegion refuses a copy within one resource.
+		const TSharedRef<const FRealtimeMeshStream> Payload = Streams.Share(FRealtimeMeshStreams::PositionPrev).ToSharedRef();
+		if (bInPlace)
+		{
+			UploadStreamInPlace(UpdateContext, FRealtimeMeshStreams::PositionPrev, Payload, FInt32Range::Empty());
+		}
+		else
+		{
+			UploadStream(UpdateContext, FRealtimeMeshStreams::PositionPrev, Payload);
+		}
+		UpdateContext.GetState().StreamDirtyTree.Flag(Key, FRealtimeMeshStreams::PositionPrev);
+#endif
+	}
+
+	TSharedPtr<const FRealtimeMeshStream> FRealtimeMeshBufferSetManaged::SharePositionsForPreviousPositions() const
+	{
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
+		if (Streams.Contains(FRealtimeMeshStreams::PositionPrev))
+		{
+			return Streams.Share(FRealtimeMeshStreams::Position);
+		}
+#endif
+		return nullptr;
+	}
+
+	void FRealtimeMeshBufferSetManaged::TakeStream(TSharedPtr<const FRealtimeMeshStream>&& Stream, FRealtimeMeshStream& OutStream)
+	{
+		check(Stream.IsValid());
+		if (Stream.IsUnique())
+		{
+			// Nothing else refers to it, and FRealtimeMeshStreamSet::Share only hands out streams that weren't created const.
+			std::atomic_thread_fence(std::memory_order_acquire);
+			OutStream = MoveTemp(const_cast<FRealtimeMeshStream&>(*Stream));
+		}
+		else
+		{
+			OutStream = *Stream;
+		}
+		Stream.Reset();
+	}
+
+	bool FRealtimeMeshBufferSetManaged::HasMaintainedPreviousPositions() const
+	{
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
+		const FRealtimeMeshStream* Previous = Streams.Find(FRealtimeMeshStreams::PositionPrev);
+		const FRealtimeMeshStream* Positions = Streams.Find(FRealtimeMeshStreams::Position);
+		return Previous && Positions && Previous->Num() == Positions->Num() && Previous->GetLayout() == Positions->GetLayout();
+#else
+		return false;
+#endif
+	}
+
+	TOptional<FRealtimeMeshStream> FRealtimeMeshBufferSetManaged::CopyPositionsForPreviousPositions() const
+	{
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
+		const FRealtimeMeshStream* Positions = Streams.Find(FRealtimeMeshStreams::Position);
+		if (Positions && Streams.Contains(FRealtimeMeshStreams::PositionPrev))
+		{
+			return FRealtimeMeshStream(*Positions);
+		}
+#endif
+		return {};
 	}
 
 	void FRealtimeMeshBufferSetManaged::RemoveStream(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamKey& StreamKey)
 	{
-		if (Streams.Remove(StreamKey) == 0)
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		if (!Streams.Contains(StreamKey))
 		{
 			FMessageLog("RealtimeMesh").Error(
 				FText::Format(LOCTEXT("RemoveStreamInvalid", "Attempted to remove invalid stream {0} in Mesh:{1}"),
@@ -164,21 +430,15 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSetManaged::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		Streams.ForEach([&](const FRealtimeMeshStream& Stream)
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		AsConst(Streams).ForEach([&](const FRealtimeMeshStream& Stream)
 		{
-			if (Context->WantsStreamOnGPU(Stream.GetStreamKey()) && Stream.Num() > 0)
+			const FRealtimeMeshStreamKey StreamKey = Stream.GetStreamKey();
+			if (Context->WantsStreamOnGPU(StreamKey) && Stream.Num() > 0)
 			{
-				if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
-				{
-					FRealtimeMeshStream Copy(Stream);
-					const auto UpdateData = MakeShared<FRealtimeMeshSectionGroupStreamUpdateData>(MoveTemp(Copy), GetGPUBufferUsageFlags());
-					UpdateData->CreateBufferAsyncIfPossible(UpdateContext);
-
-					ProxyBuilder->AddSectionGroupTask(Key, [UpdateData](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& Proxy)
-					{
-						Proxy.CreateOrUpdateStream(RHICmdList, UpdateData);
-					}, ShouldRecreateProxyOnChange(UpdateContext));
-				}
+				// A new proxy has no previous frame, so PositionPrev starts at the current positions.
+				const bool bPreviousFromPositions = StreamKey == FRealtimeMeshStreams::PositionPrev && HasMaintainedPreviousPositions();
+				UploadStream(UpdateContext, StreamKey, Streams.Share(bPreviousFromPositions ? FRealtimeMeshStreams::Position : StreamKey).ToSharedRef());
 			}
 		});
 
@@ -187,8 +447,10 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshBufferSetManaged::Reset(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		Streams.Empty();
 		FRealtimeMeshBufferSet::Reset(UpdateContext);
+		UpdateContext.GetState<FRealtimeMeshManagedUpdateState>().CollisionGroupDirtySet.Flag(Key);
 	}
 
 	bool FRealtimeMeshBufferSetManaged::Serialize(FArchive& Ar)
@@ -198,32 +460,12 @@ namespace RealtimeMesh
 		{
 			Ar << Streams;
 		}
-
-		// The base FRealtimeMeshBufferSet keeps a TSet<FRealtimeMeshStreamKey> key
-		// registry (FRealtimeMeshBufferSet::Streams) that CPU read-back APIs
-		// (HasStreams/GetStreamKeys) consult. During normal runtime the managed
-		// CreateOrUpdateStream keeps it in sync by delegating to
-		// FRealtimeMeshBufferSet::CreateOrUpdateStream, which does
-		// `Streams.FindOrAdd(StreamKey)`. The raw-Serialize load path above only
-		// repopulates the managed payload set (this->Streams) and never touches the
-		// base registry, leaving it empty until a re-commit / proxy init rebuilds it.
-		// Replay the runtime registration here so read-back works immediately after
-		// load: register each loaded payload stream's key into the base set exactly
-		// as CreateOrUpdateStream would. This runs only on load and is idempotent —
-		// FindOrAdd on a TSet is a no-op for keys already present.
-		if (Ar.IsLoading())
-		{
-			for (const FRealtimeMeshStreamKey& StreamKey : Streams.GetStreamKeys())
-			{
-				FRealtimeMeshBufferSet::Streams.FindOrAdd(StreamKey);
-			}
-		}
-
 		return bResult;
 	}
 
 	bool FRealtimeMeshBufferSetManaged::GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshCollisionMesh& CollisionMesh) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		bool bHasMeshData = false;
 		for (const FRealtimeMeshSectionRef& Section : Sections)
 		{
@@ -231,10 +473,13 @@ namespace RealtimeMesh
 			if (ManagedSection->HasCollision(LockContext))
 			{
 				URealtimeMeshCollisionTools::AppendStreamsToCollisionMesh(CollisionMesh, Streams, ManagedSection->GetConfig(LockContext).MaterialSlot,
-					ManagedSection->GetStreamRange(LockContext).GetMinIndex() / REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE,
-					ManagedSection->GetStreamRange(LockContext).NumPrimitives(REALTIME_MESH_NUM_INDICES_PER_PRIMITIVE));
+					ManagedSection->GetStreamRange(LockContext));
 				bHasMeshData = true;
 			}
+		}
+		if (bHasMeshData)
+		{
+			Diagnostics::CountCollisionEvent(Diagnostics::ECollisionEvent::BufferSetExtracted);
 		}
 		return bHasMeshData;
 	}
@@ -242,13 +487,20 @@ namespace RealtimeMesh
 
 	// -------- FRealtimeMeshLODManaged --------
 
+	void FRealtimeMeshBufferSetManaged::InvalidateCollision(FRealtimeMeshUpdateContext& UpdateContext) const
+	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		UpdateContext.GetState<FRealtimeMeshManagedUpdateState>().CollisionGroupDirtySet.Flag(Key);
+	}
+
 	bool FRealtimeMeshLODManaged::GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& ComplexGeometry) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		bool bHasSectionData = false;
-		for (const auto& SectionGroup : SectionGroups)
+		for (const auto& BufferSet : BufferSets)
 		{
 			FRealtimeMeshCollisionMesh NewMesh;
-			const bool bHadData = StaticCastSharedRef<FRealtimeMeshBufferSetManaged>(SectionGroup)->GenerateComplexCollision(LockContext, NewMesh);
+			const bool bHadData = StaticCastSharedRef<FRealtimeMeshBufferSetManaged>(BufferSet)->GenerateComplexCollision(LockContext, NewMesh);
 			if (bHadData)
 			{
 				ComplexGeometry.Add(MoveTemp(NewMesh));
@@ -266,7 +518,7 @@ namespace RealtimeMesh
 		return MakeShared<FRealtimeMeshSectionManaged>(Context, InKey);
 	}
 
-	FRealtimeMeshSectionGroupRef FRealtimeMeshManaged::CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const
+	FRealtimeMeshBufferSetRef FRealtimeMeshManaged::CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const
 	{
 		return MakeShared<FRealtimeMeshBufferSetManaged>(Context, InKey);
 	}
@@ -283,14 +535,43 @@ namespace RealtimeMesh
 
 
 
+	FRealtimeMeshManaged::FRealtimeMeshManaged(const FRealtimeMeshContextRef& InContext)
+		: FRealtimeMesh(InContext)
+		, NaniteResources()
+		, DistanceField(MakeShared<const FRealtimeMeshDistanceField>())
+		, CollisionState(MakeShared<FRealtimeMeshManagedCollisionState>())
+	{
+	}
+
+#if RMC_COLLISION_TEST_HOOKS
+	struct FRealtimeMeshManagedCollisionAccess
+	{
+		static const FRealtimeMeshManagedCollisionState& GetState(const FRealtimeMeshManaged& Mesh) { return *Mesh.CollisionState; }
+		static const FRealtimeMeshContextRef& GetContext(const FRealtimeMeshManaged& Mesh) { return Mesh.Context; }
+		static bool HasPendingRequest(const FRealtimeMeshManaged& Mesh) { return Mesh.PendingCollisionPromise.IsValid(); }
+	};
+
+	CollisionInternal::FMeshCollisionStats CollisionInternal::GetMeshCollisionStatsForTests(const FRealtimeMeshManaged& Mesh)
+	{
+		const FRealtimeMeshManagedCollisionState& State = FRealtimeMeshManagedCollisionAccess::GetState(Mesh);
+		FMeshCollisionStats Stats;
+		Stats.RebuildsStarted = State.Stats.RebuildsStarted.load();
+		Stats.RebuildsApplied = State.Stats.RebuildsApplied.load();
+		Stats.RebuildsDiscarded = State.Stats.RebuildsDiscarded.load();
+		Stats.BufferSetsRead = State.Stats.BufferSetsRead.load();
+		Stats.TriangleMeshesCooked = State.Stats.TriangleMeshesCooked.load();
+		FRealtimeMeshScopeGuardRead ScopeGuard(FRealtimeMeshManagedCollisionAccess::GetContext(Mesh));
+		Stats.bRebuildInFlight = State.bRebuildInFlight;
+		Stats.bRebuildPending = FRealtimeMeshManagedCollisionAccess::HasPendingRequest(Mesh);
+		return Stats;
+	}
+#endif
+
 	FRealtimeMeshManaged::~FRealtimeMeshManaged()
 	{
 		if (PendingCollisionPromise)
 		{
-			// The final reference to this mesh can be dropped on any thread, but chained
-			// BP/collision completion delegates expect to run on the game thread. Move the
-			// promise out and fulfil it there. DoOnGameThread runs the callable in place when
-			// already on the GT, otherwise schedules it via AsyncTask(GameThread).
+			// The last reference can drop on any thread, but completion delegates expect the game thread.
 			DoOnGameThread([Promise = MoveTemp(PendingCollisionPromise)]() mutable
 			{
 				Promise->SetValue(ERealtimeMeshCollisionUpdateResult::Ignored);
@@ -308,7 +589,15 @@ namespace RealtimeMesh
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
 		CollisionConfig = InCollisionConfig;
+		CollisionConfigRevision++;
 		return MarkCollisionDirty();
+	}
+
+	uint64 FRealtimeMeshManaged::GetCollisionRevision() const
+	{
+		FRealtimeMeshScopeGuardRead ScopeGuard(Context->GetGuard());
+		// Both only grow, so their sum changes whenever either does.
+		return CollisionGeometryRevision + CollisionConfigRevision;
 	}
 
 	FRealtimeMeshSimpleGeometry FRealtimeMeshManaged::GetSimpleGeometry() const
@@ -321,6 +610,7 @@ namespace RealtimeMesh
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
 		SimpleGeometry = InSimpleGeometry;
+		CollisionGeometryRevision++;
 		return MarkCollisionDirty();
 	}
 
@@ -330,6 +620,7 @@ namespace RealtimeMesh
 		if (ComplexGeometry.NumMeshes() > 0)
 		{
 			ComplexGeometry.Reset();
+			CollisionGeometryRevision++;
 			return MarkCollisionDirty();
 		}
 
@@ -340,6 +631,7 @@ namespace RealtimeMesh
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
 		ComplexGeometry = MoveTemp(InComplexMeshGeometry);
+		CollisionGeometryRevision++;
 		return MarkCollisionDirty();
 	}
 
@@ -359,22 +651,21 @@ namespace RealtimeMesh
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
 		EditFunc(ComplexGeometry);
+		CollisionGeometryRevision++;
 		return MarkCollisionDirty();
 	}
 
 	bool FRealtimeMeshManaged::HasNaniteResources(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return NaniteResources && NaniteResources->HasValidData();
 	}
 
 	void FRealtimeMeshManaged::SetNaniteResources(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshNaniteResourcesPtr&& InNaniteResources)
 	{
-		// Nanite resource-sharing: initialize the incoming instance ONCE here (game thread) and keep it as
-		// the single live registration for this mesh, rather than storing a never-initialized "master" and
-		// deep-cloning + re-registering it for every consumer. Replacing the member drops this mesh's
-		// reference to the previous instance; any still-live proxy versions / scene proxies keep it alive
-		// until their last reference drops, at which point the custom deleter releases the old registration
-		// (same copy-on-write lifetime as the distance-field / card snapshots).
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Initialize once here and share the instance with every proxy. Live proxies keep the previous
+		// instance alive until their last reference drops, when the custom deleter releases it.
 		if (InNaniteResources.IsValid() && InNaniteResources->HasValidData())
 		{
 			FGCScopeGuard GCGuard;
@@ -390,14 +681,12 @@ namespace RealtimeMesh
 
 		if (NaniteResources.IsValid() && NaniteResources->HasValidData())
 		{
-			// Hand the shared live instance to the proxy by refcount bump (no clone, already initialized).
 			if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 			{
-				ProxyBuilder->SetHasNaniteData(true);
 				ProxyBuilder->AddMeshTask([Resources = NaniteResources](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 				{
 					Proxy.SetNaniteResources_RT(Resources);
-				}, true);
+				});
 			}
 		}
 		else
@@ -408,6 +697,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshManaged::ClearNaniteResources(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		NaniteResources.Reset();
 		MarkBoundsDirtyIfNotOverridden(UpdateContext);
 		FRealtimeMesh::ClearNaniteResources(UpdateContext);
@@ -415,69 +705,72 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshManaged::ProcessDistanceField(TFunctionRef<void(const FRealtimeMeshDistanceField&)> ProcessFunc) const
 	{
-		// API-L8: invoke the callback while the read guard is held so the reference the
-		// caller sees cannot be swapped out from under it (fixes the former TOCTOU where
-		// GetDistanceField() returned a reference after releasing its read guard).
 		FRealtimeMeshScopeGuardRead ScopeGuard(Context->GetGuard());
 		ProcessFunc(*DistanceField);
 	}
 
 	void FRealtimeMeshManaged::SetDistanceField(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshDistanceField&& InDistanceField)
 	{
-		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
-		// Copy-on-write: allocate a fresh immutable snapshot rather than mutating the live
-		// one (an in-flight proxy-recreate task may still be holding the previous snapshot).
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Copy-on-write: in-flight proxy tasks may still hold the previous snapshot.
 		DistanceField = MakeShared<const FRealtimeMeshDistanceField>(InDistanceField);
 		return FRealtimeMesh::SetDistanceField(UpdateContext, MoveTemp(InDistanceField));
 	}
 
 	void FRealtimeMeshManaged::ClearDistanceField(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
-		// Copy-on-write: swap in a fresh empty snapshot instead of clearing in place.
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Copy-on-write: swap in an empty snapshot instead of clearing in place.
 		DistanceField = MakeShared<const FRealtimeMeshDistanceField>();
 		return FRealtimeMesh::ClearDistanceField(UpdateContext);
 	}
 
 	const FRealtimeMeshCardRepresentation* FRealtimeMeshManaged::GetCardRepresentation(const FRealtimeMeshLockContext& LockContext) const
 	{
+		RMC_CHECK_READ_CONTEXT(LockContext);
 		return CardRepresentation.Get();
 	}
 
 	void FRealtimeMeshManaged::SetCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshCardRepresentation&& InCardRepresentation)
 	{
-		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
-		// Copy-on-write: allocate a fresh immutable snapshot rather than mutating the live one.
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
+		// Copy-on-write: never mutate the live snapshot.
 		CardRepresentation = MakeShared<const FRealtimeMeshCardRepresentation>(InCardRepresentation);
 		return FRealtimeMesh::SetCardRepresentation(UpdateContext, MoveTemp(InCardRepresentation));
 	}
 
 	void FRealtimeMeshManaged::ClearCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext)
 	{
-		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		CardRepresentation.Reset();
 		FRealtimeMesh::ClearCardRepresentation(UpdateContext);
 	}
 
 	bool FRealtimeMeshManaged::GenerateComplexCollision(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshComplexGeometry& OutComplexGeometry) const
 	{
-		OutComplexGeometry = ComplexGeometry;
+		RMC_CHECK_READ_CONTEXT(LockContext);
+		// Custom meshes by index, then LOD 0's buffer sets: the order of the body's triangle meshes.
+		OutComplexGeometry.Reset();
+		for (const int32 Index : ComplexGeometry.GetMeshIDs())
+		{
+			OutComplexGeometry.Add(ComplexGeometry.GetByIndex(Index));
+		}
+		bool bHasGeometry = OutComplexGeometry.NumMeshes() > 0;
 
-		// TODO: Allow other LOD to be used for collision?
 		if (LODs.IsValidIndex(0))
 		{
-			return StaticCastSharedRef<FRealtimeMeshLODManaged>(LODs[0])->GenerateComplexCollision(LockContext, OutComplexGeometry);
+			bHasGeometry |= StaticCastSharedRef<FRealtimeMeshLODManaged>(LODs[0])->GenerateComplexCollision(LockContext, OutComplexGeometry);
 		}
-		return false;
+		return bHasGeometry;
 	}
 
 	void FRealtimeMeshManaged::InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext) const
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		FRealtimeMesh::InitializeProxy(UpdateContext);
 		if (auto ProxyBuilder = UpdateContext.GetProxyBuilder())
 		{
-			// API-L8: capture the shared immutable snapshots by refcount bump instead of
-			// deep-copying the DF / card payload on every proxy recreate.
+			// Share the immutable snapshots rather than deep-copying them per proxy recreate.
 			ProxyBuilder->AddMeshTask([DistanceFieldSnapshot = DistanceField](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 			{
 				Proxy.SetDistanceField(DistanceFieldSnapshot);
@@ -493,23 +786,32 @@ namespace RealtimeMesh
 
 			if (NaniteResources.IsValid() && NaniteResources->HasValidData())
 			{
-				// Nanite resource-sharing: hand the already-initialized shared instance to the new proxy
-				// version by refcount bump — no clone, no re-registration, so streamed-in detail pages are
-				// retained across a proxy recreate (they used to be dropped and had to re-stream).
-				ProxyBuilder->SetHasNaniteData(true);
+				// Share the initialized instance so streamed-in pages survive the proxy recreate.
 				ProxyBuilder->AddMeshTask([Resources = NaniteResources](FRHICommandListBase& RHICmdList, FRealtimeMeshProxy& Proxy)
 				{
 					Proxy.SetNaniteResources_RT(Resources);
-				}, true);
+				});
 			}
 		}
 	}
 
 	void FRealtimeMeshManaged::ResetInternal(FRealtimeMeshUpdateContext& UpdateContext, bool bRemoveRenderProxy)
 	{
-		FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		CollisionConfig = FRealtimeMeshCollisionConfiguration();
 		SimpleGeometry = FRealtimeMeshSimpleGeometry();
+		ComplexGeometry = FRealtimeMeshComplexGeometry();
+		CollisionGeometryRevision++;
+		CollisionState->InvalidateAll();
+		// A rebuild that already read the old geometry installs it when it finishes; the one requested here then
+		// replaces it with the reset mesh's collision.
+		if (CollisionState->bRebuildInFlight)
+		{
+			RequestCollisionRebuild_AssumesLocked();
+		}
+		// Swap in fresh snapshots; in-flight proxy tasks may still hold the old ones.
+		DistanceField = MakeShared<const FRealtimeMeshDistanceField>();
+		CardRepresentation.Reset();
 
 		FRealtimeMesh::ResetInternal(UpdateContext, bRemoveRenderProxy);
 
@@ -518,37 +820,70 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshManaged::FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext)
 	{
+		RMC_CHECK_WRITE_CONTEXT(UpdateContext);
 		FRealtimeMesh::FinalizeUpdate(UpdateContext);
 
-		if (UpdateContext.GetState<FRealtimeMeshManagedUpdateState>().CollisionGroupDirtySet.HasAnyDirty())
+		// Collision comes from LOD 0 only.
+		const FRealtimeMeshManagedUpdateState& State = UpdateContext.GetState<FRealtimeMeshManagedUpdateState>();
+		bool bCollisionChanged = false;
 		{
-			MarkCollisionDirtyNoCallback();
+			FScopeLock StateLock(&CollisionState->Lock);
+			State.CollisionGroupDirtySet.ForEach([&](const FRealtimeMeshBufferSetKey& BufferSetKey)
+			{
+				if (BufferSetKey.LOD() == FRealtimeMeshLODKey(0))
+				{
+					CollisionState->DirtyBufferSets.Add(BufferSetKey);
+					bCollisionChanged = true;
+				}
+			});
+
+			// Removing a section or buffer set, or changing a section's config, changes collision without touching
+			// streams: compare what the newest rebuild read with what is there now.
+			const bool bCheckAll = State.bNeedsCollisionUpdate;
+			if (bCheckAll || State.ConfigDirtyTree.IsDirty(FRealtimeMeshLODKey(0)))
+			{
+				const FRealtimeMeshLODPtr LOD = LODs.IsValidIndex(0) ? FRealtimeMeshLODPtr(LODs[0]) : FRealtimeMeshLODPtr();
+				for (const TPair<FRealtimeMeshBufferSetKey, FCollisionSignature>& Entry : CollisionState->Extracted)
+				{
+					if ((!bCheckAll && !State.ConfigDirtyTree.IsDirty(Entry.Key)) || CollisionState->DirtyBufferSets.Contains(Entry.Key))
+					{
+						continue;
+					}
+					const FRealtimeMeshBufferSetPtr BufferSet = LOD.IsValid() ? LOD->GetBufferSet(UpdateContext, Entry.Key) : nullptr;
+					if (!BufferSet.IsValid() || MakeCollisionSignature(UpdateContext, *BufferSet) != Entry.Value)
+					{
+						CollisionState->DirtyBufferSets.Add(Entry.Key);
+						bCollisionChanged = true;
+					}
+				}
+			}
 		}
 
-		if (UpdateContext.GetState().bNeedsBoundsUpdate && !Bounds.HasUserSetBounds())
+		if (bCollisionChanged)
 		{
-			TOptional<FBoxSphereBounds3f> NewBounds;
+			RequestCollisionRebuild_AssumesLocked();
+		}
 
-			if (NaniteResources && NaniteResources->HasValidData())
-			{
-				NewBounds = FBoxSphereBounds3f(NaniteResources->GetBounds());
-			}
-
-			if (NewBounds && Bounds.HasComputedBounds())
-			{
-				NewBounds = *NewBounds + Bounds.GetComputedBounds();
-			}
-
-			if (NewBounds)
-			{
-				Bounds.SetComputedBounds(*NewBounds);
-			}
+		// The base update falls back to a unit sphere when no LOD has bounds; Nanite data replaces that
+		// fallback rather than being merged with it.
+		if (UpdateContext.GetState().bNeedsBoundsUpdate && !Bounds.HasUserSetBounds() && NaniteResources && NaniteResources->HasValidData())
+		{
+			const TOptional<FBoxSphereBounds3f> LODBounds = AccumulateBounds(LODs,
+				[&UpdateContext](const FRealtimeMeshLODRef& LOD) { return LOD->GetLocalBounds(UpdateContext); });
+			const FBoxSphereBounds3f NaniteBounds(NaniteResources->GetBounds());
+			Bounds.SetComputedBounds(LODBounds.IsSet() ? *LODBounds + NaniteBounds : NaniteBounds);
 		}
 	}
 
 	bool FRealtimeMeshManaged::Serialize(FArchive& Ar, URealtimeMesh* Owner)
 	{
 		const bool bResult = FRealtimeMesh::Serialize(Ar, Owner);
+
+		if (Ar.IsLoading())
+		{
+			CollisionGeometryRevision++;
+			CollisionState->InvalidateAll();
+		}
 
 		if (Ar.CustomVer(FRealtimeMeshVersion::GUID) >= FRealtimeMeshVersion::SimpleMeshStoresCollisionConfig)
 		{
@@ -589,11 +924,8 @@ namespace RealtimeMesh
 
 		if (Ar.CustomVer(FRealtimeMeshVersion::GUID) >= FRealtimeMeshVersion::DistanceFieldAndCardRepresentationSupport)
 		{
-			// API-L8: DistanceField / CardRepresentation are now immutable shared snapshots.
-			// FRealtimeMeshDistanceField::Serialize is non-const and (on save) mutates the
-			// FByteBulkData, so we serialize through a temp: on load we build a fresh snapshot
-			// and swap it in; on save/count we serialize a copy so a live snapshot (possibly
-			// pinned by an in-flight proxy-recreate task) is never mutated. Bytes are identical.
+			// Serialize mutates the bulk data even on save, so go through a temp copy and never
+			// touch a live snapshot (a proxy task may be holding it).
 			if (Ar.IsLoading())
 			{
 				FRealtimeMeshDistanceField DistanceFieldTemp;
@@ -628,37 +960,35 @@ namespace RealtimeMesh
 			}
 		}
 
-		// NOTE: Do NOT trigger a collision rebuild here on load. During archive
-		// load RenderProxy is never valid (it is created lazily), so the old
-		// `Ar.IsLoading() && RenderProxy` gate was dead code. The load-time
-		// collision rebuild is now kicked off from URealtimeMeshManaged::PostLoad(),
-		// which mirrors PostDuplicate. Adding a trigger here as well would
-		// double-mark collision dirty on load.
+		// Don't trigger a collision rebuild here: URealtimeMeshManaged::PostLoad does it.
 
 		return bResult;
+	}
+
+	void FRealtimeMeshManaged::RequestCollisionRebuild_AssumesLocked() const
+	{
+		MarkForEndOfFrameUpdate();
+		if (!PendingCollisionPromise.IsValid())
+		{
+			PendingCollisionPromise = MakeShared<TPromise<ERealtimeMeshCollisionUpdateResult>>();
+		}
 	}
 
 	void FRealtimeMeshManaged::MarkCollisionDirtyNoCallback() const
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context);
-		MarkForEndOfFrameUpdate();
-
-		if (!PendingCollisionPromise.IsValid())
-		{
-			PendingCollisionPromise = MakeShared<TPromise<ERealtimeMeshCollisionUpdateResult>>();
-		}
+		RequestCollisionRebuild_AssumesLocked();
 	}
 
 	TFuture<ERealtimeMeshCollisionUpdateResult> FRealtimeMeshManaged::MarkCollisionDirty() const
 	{
 		FRealtimeMeshScopeGuardWrite ScopeGuard(Context);
-		MarkForEndOfFrameUpdate();
-
 		if (!PendingCollisionPromise.IsValid())
 		{
-			PendingCollisionPromise = MakeShared<TPromise<ERealtimeMeshCollisionUpdateResult>>();
+			RequestCollisionRebuild_AssumesLocked();
 			return PendingCollisionPromise->GetFuture();
 		}
+		MarkForEndOfFrameUpdate();
 
 		const auto NewPendingPromise = MakeShared<TPromise<ERealtimeMeshCollisionUpdateResult>>();
 		auto NewReturnPromise = MakeShared<TPromise<ERealtimeMeshCollisionUpdateResult>>();
@@ -675,11 +1005,18 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshManaged::ProcessEndOfFrameUpdates()
 	{
+		Diagnostics::FScopedCollisionTimer GameThreadTimer(Diagnostics::ECollisionPhase::GameThread);
 		TSharedPtr<TPromise<ERealtimeMeshCollisionUpdateResult>> CollisionPromise;
 		{
 			FRealtimeMeshScopeGuardWrite ScopeGuard(Context);
-			CollisionPromise = MoveTemp(PendingCollisionPromise);
-			PendingCollisionPromise.Reset();
+			// While a rebuild runs, requests wait together in PendingCollisionPromise; when it finishes it marks the mesh
+			// again, and the next rebuild reads the newest state and resolves them all.
+			if (!CollisionState->bRebuildInFlight)
+			{
+				CollisionPromise = MoveTemp(PendingCollisionPromise);
+				PendingCollisionPromise.Reset();
+				CollisionState->bRebuildInFlight = CollisionPromise.IsValid();
+			}
 		}
 
 		if (CollisionPromise.IsValid())
@@ -687,53 +1024,221 @@ namespace RealtimeMesh
 			auto Promise = MoveTemp(*CollisionPromise);
 
 			const int32 UpdateKey = GetNextCollisionUpdateVersion();
+			Diagnostics::CountCollisionEvent(Diagnostics::ECollisionEvent::CookStarted);
+			RMC_COLLISION_STAT(*CollisionState, RebuildsStarted, 1);
 
 			auto CollisionData = MakeShared<FRealtimeMeshCollisionInfo>();
 
-			// Read CollisionConfig/SimpleGeometry under the guard: the setters take the
-			// write guard from any thread, so reading them unguarded here would be a torn read.
+			// Setters write these from any thread, so read them under the guard.
 			bool bAsyncCook;
+			uint64 SimpleGeometryRevision;
+			TArray<int32> StoredHullsNeedingCook;
 			{
 				FRealtimeMeshScopeGuardRead ScopeGuard(Context);
 				bAsyncCook = CollisionConfig.bUseAsyncCook;
 				CollisionData->Configuration = CollisionConfig;
 				CollisionData->SimpleGeometry = SimpleGeometry;
+				SimpleGeometryRevision = CollisionGeometryRevision;
+				if (!CollisionConfig.bUseComplexAsSimpleCollision)
+				{
+					StoredHullsNeedingCook = SimpleGeometry.GetMeshIDsNeedingCook();
+				}
 			}
 
 			const ERealtimeMeshThreadType AllowedGenerationThread = bAsyncCook ? ERealtimeMeshThreadType::AsyncThread : ERealtimeMeshThreadType::GameThread;
 
 			auto ThisWeak = StaticCastWeakPtr<FRealtimeMeshManaged>(this->AsWeak());
 
-			DoOnAllowedThread(AllowedGenerationThread, [ThisWeak, CollisionData, ResultPromise = MoveTemp(Promise), UpdateKey]() mutable
+			// Ends the rebuild on the game thread: lets the next one start, then resolves the callers' futures.
+			auto FinishRebuild = [ThisWeak](TPromise<ERealtimeMeshCollisionUpdateResult>&& ResultPromise, ERealtimeMeshCollisionUpdateResult Result)
+			{
+				check(IsInGameThread());
+				Diagnostics::CountCollisionEvent(Result == ERealtimeMeshCollisionUpdateResult::Updated ? Diagnostics::ECollisionEvent::CookApplied : Diagnostics::ECollisionEvent::CookDiscarded);
+				if (const auto ThisShared = ThisWeak.Pin())
+				{
+					if (Result == ERealtimeMeshCollisionUpdateResult::Updated)
+					{
+						RMC_COLLISION_STAT(*ThisShared->CollisionState, RebuildsApplied, 1);
+					}
+					else
+					{
+						RMC_COLLISION_STAT(*ThisShared->CollisionState, RebuildsDiscarded, 1);
+					}
+					bool bHasPendingRequest;
+					{
+						FRealtimeMeshScopeGuardWrite ScopeGuard(ThisShared->Context);
+						ThisShared->CollisionState->bRebuildInFlight = false;
+						bHasPendingRequest = ThisShared->PendingCollisionPromise.IsValid();
+					}
+					if (bHasPendingRequest)
+					{
+						ThisShared->MarkForEndOfFrameUpdate();
+					}
+				}
+				ResultPromise.EmplaceValue(Result);
+			};
+
+			DoOnAllowedThread(AllowedGenerationThread, [ThisWeak, CollisionData, ResultPromise = MoveTemp(Promise), UpdateKey, FinishRebuild,
+				SimpleGeometryRevision, StoredHullsNeedingCook = MoveTemp(StoredHullsNeedingCook)]() mutable
 			{
 				if (const auto ThisShared = ThisWeak.Pin())
 				{
-					// Scope the access context (and thus the mesh read lock) to just the geometry
-					// extraction. UpdateCollision runs the synchronous Chaos cook on the independent
-					// copied CollisionData below, so it must not hold the mesh lock — otherwise a
-					// long cook blocks the next game-thread write for its whole duration.
+					FRealtimeMeshManagedCollisionState& State = *ThisShared->CollisionState;
+
+					// A buffer set this rebuild read, and where its mesh is in the complex geometry (INDEX_NONE for none).
+					struct FBufferSetMesh
+					{
+						FRealtimeMeshBufferSetKey Key;
+						FCollisionSignature Signature;
+						int32 MeshIndex;
+					};
+					TArray<FBufferSetMesh> BufferSetMeshes;
+					const bool bWithUVs = UPhysicsSettings::Get()->bSupportUVFromHitResults;
+
+					// Stored custom mesh index to its index in CollisionData, for keeping new cooks on the stored geometry.
+					TMap<int32, int32> StoredToCollisionIndex;
+
+					// Hold the mesh read lock only for extraction; the cook below runs on the copy so a
+					// long cook doesn't block game-thread writes.
+					uint64 ComplexGeometryRevision;
+					TArray<int32> StoredMeshesNeedingCook;
 					{
 						FRealtimeMeshAccessContext AccessContext(ThisShared.ToSharedRef());
-						FRealtimeMeshComplexGeometry NewComplexGeometry;
+						Diagnostics::FScopedCollisionTimer ExtractTimer(Diagnostics::ECollisionPhase::Extract);
+						ComplexGeometryRevision = ThisShared->CollisionGeometryRevision;
+						StoredMeshesNeedingCook = ThisShared->ComplexGeometry.GetMeshIDsNeedingCook();
 
-						if (ThisShared->GenerateComplexCollision(AccessContext, NewComplexGeometry))
+						// The body's triangle meshes, in this order: custom meshes by index, then LOD 0's buffer sets.
+						FRealtimeMeshComplexGeometry& OutComplexGeometry = CollisionData->ComplexGeometry;
+						OutComplexGeometry.Reset();
+						for (const int32 StoredIndex : ThisShared->ComplexGeometry.GetMeshIDs())
 						{
-							CollisionData->ComplexGeometry = MoveTemp(NewComplexGeometry);
+							StoredToCollisionIndex.Add(StoredIndex, OutComplexGeometry.Add(ThisShared->ComplexGeometry.GetByIndex(StoredIndex)));
 						}
+
+						TSet<FRealtimeMeshBufferSetKey> DirtyBufferSets;
+						bool bAllDirty;
+						{
+							FScopeLock StateLock(&State.Lock);
+							DirtyBufferSets = MoveTemp(State.DirtyBufferSets);
+							State.DirtyBufferSets.Reset();
+							bAllDirty = State.bAllDirty;
+							State.bAllDirty = false;
+							State.Extracted.Reset();
+						}
+
+						if (ThisShared->LODs.IsValidIndex(0))
+						{
+							// Every buffer set is asked once and its answer kept, so an override of GenerateComplexCollision
+							// can give collision to a buffer set no section of which has the collision flag.
+							ThisShared->LODs[0]->ProcessBufferSetsAs<FRealtimeMeshBufferSetManaged>(AccessContext, [&](const FRealtimeMeshBufferSetManaged& BufferSet)
+							{
+								FCollisionSignature Signature = MakeCollisionSignature(AccessContext, BufferSet);
+								const FRealtimeMeshBufferSetKey& BufferSetKey = BufferSet.GetKey(AccessContext);
+
+								bool bReuse = false;
+								TSharedPtr<FRealtimeMeshCookedTriMeshData> Reusable;
+								{
+									FScopeLock StateLock(&State.Lock);
+									const FRealtimeMeshManagedCollisionState::FCookedBufferSet* Cached = State.Cooked.Find(BufferSetKey);
+									if (!bAllDirty && !DirtyBufferSets.Contains(BufferSetKey) && Cached && Cached->Signature == Signature && Cached->bWithUVs == bWithUVs)
+									{
+										bReuse = true;
+										Reusable = Cached->Cooked;
+									}
+								}
+
+								FRealtimeMeshCollisionMesh Mesh;
+								bool bHasMesh;
+								if (bReuse)
+								{
+									bHasMesh = Reusable.IsValid();
+									if (bHasMesh)
+									{
+										URealtimeMeshCollisionTools::SetCookedMesh(Mesh, Reusable);
+									}
+								}
+								else
+								{
+									bHasMesh = BufferSet.GenerateComplexCollision(AccessContext, Mesh);
+									if (bHasMesh)
+									{
+										RMC_COLLISION_STAT(State, BufferSetsRead, 1);
+									}
+								}
+
+								if (bHasMesh || !Signature.IsEmpty())
+								{
+									FScopeLock StateLock(&State.Lock);
+									State.Extracted.Add(BufferSetKey, Signature);
+								}
+								const int32 MeshIndex = bHasMesh ? OutComplexGeometry.Add(MoveTemp(Mesh)) : INDEX_NONE;
+								BufferSetMeshes.Add({ BufferSetKey, MoveTemp(Signature), MeshIndex });
+							});
+						}
+					}
+
+#if RMC_COLLISION_TEST_HOOKS
+					RunRebuildCookHook(*ThisShared);
+					for (const int32 MeshIndex : CollisionData->ComplexGeometry.GetMeshIDsNeedingCook())
+					{
+						RMC_COLLISION_STAT(State, TriangleMeshesCooked, CollisionData->ComplexGeometry.GetByIndex(MeshIndex).GetVertices().Num() > 0 ? 1 : 0);
+					}
+#endif
+					{
+						Diagnostics::FScopedCollisionTimer CookTimer(Diagnostics::ECollisionPhase::Cook);
+						CookCollision(*CollisionData);
+					}
+
+					// Keep the new cooks on the stored geometry so the next update reuses them, unless it
+					// changed meanwhile.
+					if (StoredMeshesNeedingCook.Num() > 0 || StoredHullsNeedingCook.Num() > 0)
+					{
+						FRealtimeMeshScopeGuardWrite ScopeGuard(ThisShared->Context);
+						if (ThisShared->CollisionGeometryRevision == ComplexGeometryRevision)
+						{
+							for (const int32 Index : StoredMeshesNeedingCook)
+							{
+								URealtimeMeshCollisionTools::ShareCookedMesh(CollisionData->ComplexGeometry.GetByIndex(StoredToCollisionIndex.FindChecked(Index)), ThisShared->ComplexGeometry.GetByIndex(Index));
+							}
+						}
+						if (ThisShared->CollisionGeometryRevision == SimpleGeometryRevision)
+						{
+							for (const int32 Index : StoredHullsNeedingCook)
+							{
+								URealtimeMeshCollisionTools::ShareCookedMesh(CollisionData->SimpleGeometry.ConvexHulls.GetByIndex(Index), ThisShared->SimpleGeometry.ConvexHulls.GetByIndex(Index));
+							}
+						}
+					}
+
+					// Keep every buffer set's answer for the next rebuild. A buffer set changed since it was read is in
+					// DirtyBufferSets again, which the next rebuild checks before it reuses anything.
+					{
+						FScopeLock StateLock(&State.Lock);
+						TMap<FRealtimeMeshBufferSetKey, FRealtimeMeshManagedCollisionState::FCookedBufferSet> Cooked;
+						Cooked.Reserve(BufferSetMeshes.Num());
+						for (FBufferSetMesh& BufferSetMesh : BufferSetMeshes)
+						{
+							FRealtimeMeshManagedCollisionState::FCookedBufferSet& Entry = Cooked.Add(BufferSetMesh.Key);
+							Entry.Signature = MoveTemp(BufferSetMesh.Signature);
+							Entry.Cooked = BufferSetMesh.MeshIndex != INDEX_NONE ? CollisionData->ComplexGeometry.GetByIndex(BufferSetMesh.MeshIndex).GetCooked() : nullptr;
+							Entry.bWithUVs = bWithUVs;
+						}
+						State.Cooked = MoveTemp(Cooked);
 					}
 
 					auto CollisionUpdateFuture = ThisShared->UpdateCollision(MoveTemp(*CollisionData), UpdateKey);
 
-					ContinueOnGameThread(MoveTemp(CollisionUpdateFuture), [ResultPromise = MoveTemp(ResultPromise)](TFuture<ERealtimeMeshCollisionUpdateResult>&& Result) mutable
+					ContinueOnGameThread(MoveTemp(CollisionUpdateFuture), [ResultPromise = MoveTemp(ResultPromise), FinishRebuild](TFuture<ERealtimeMeshCollisionUpdateResult>&& Result) mutable
 					{
-						ResultPromise.EmplaceValue(Result.Get());
+						FinishRebuild(MoveTemp(ResultPromise), Result.Get());
 					});
 				}
 				else
 				{
-					DoOnGameThread([ResultPromise = MoveTemp(ResultPromise)]() mutable
+					DoOnGameThread([ResultPromise = MoveTemp(ResultPromise), FinishRebuild]() mutable
 					{
-						ResultPromise.EmplaceValue(ERealtimeMeshCollisionUpdateResult::Ignored);
+						FinishRebuild(MoveTemp(ResultPromise), ERealtimeMeshCollisionUpdateResult::Ignored);
 					});
 				}
 			});
@@ -745,11 +1250,7 @@ namespace RealtimeMesh
 
 namespace
 {
-	// DUP-011: shared BP-callback continuation. Every UObject-facing wrapper below tails its
-	// TFuture result into the bound dynamic delegate with the same
-	// .Next([Cb](Status){ (void)Cb.ExecuteIfBound(Status); }). Collapse that tail onto one
-	// helper templated over the status + delegate type. Thread/continuation semantics are
-	// unchanged — .Next stays .Next and the delegate is still captured by value.
+	// Forwards a future's result to a Blueprint completion delegate (captured by value).
 	template <typename TStatus, typename TDelegate>
 	void ExecuteCallbackOnCompletion(TFuture<TStatus>&& Future, const TDelegate& Callback)
 	{
@@ -765,16 +1266,18 @@ URealtimeMeshManaged::URealtimeMeshManaged(const FObjectInitializer& ObjectIniti
 	: URealtimeMesh(ObjectInitializer)
 	, bShouldSerializeMeshData(true)
 {
-	// Abstract — concrete leaves call Initialize() with their own shared resources.
 }
 
 void URealtimeMeshManaged::Serialize(FArchive& Ar)
 {
-	// Bypass URealtimeMesh::Serialize and write the byte layout that older Managed
-	// asset versions used (UObject bytes → custom-ver-gated bShouldSerializeMeshData
-	// → optional mesh data). Calling Super here would also write the mesh data
-	// unconditionally and we'd end up writing it twice.
+	// Bypasses URealtimeMesh::Serialize to keep the existing Managed asset layout (UObject bytes,
+	// then version-gated bShouldSerializeMeshData, then optional mesh data). Super would write the mesh twice.
 	UObject::Serialize(Ar);
+
+	if (Ar.IsLoading())
+	{
+		RebuildSlotNameLookup();
+	}
 
 	if (!IsTemplate())
 	{
@@ -806,10 +1309,10 @@ TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::CreateSection(cons
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-	UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetManaged>(SectionKey,
-		[SectionKey, Config, StreamRange](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetManaged& SectionGroup)
+	UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetManaged>(SectionKey,
+		[SectionKey, Config, StreamRange](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetManaged& BufferSet)
 	{
-		SectionGroup.CreateOrUpdateSection(UpdateContext, SectionKey, Config, StreamRange);
+		BufferSet.CreateOrUpdateSection(UpdateContext, SectionKey, Config, StreamRange);
 	});
 
 	UpdateBuilder.AddSectionTask<FRealtimeMeshSectionManaged>(SectionKey,
@@ -835,6 +1338,32 @@ TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::UpdateSectionConfi
 	return UpdateBuilder.Commit(GetManagedMeshData());
 }
 
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::UpdateSectionConfigKeepCollision(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config)
+{
+	FRealtimeMeshUpdateBuilder UpdateBuilder;
+
+	UpdateBuilder.AddSectionTask<FRealtimeMeshSectionManaged>(SectionKey,
+	[Config](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshSectionManaged& Section)
+	{
+		Section.UpdateConfig(UpdateContext, Config);
+	});
+
+	return UpdateBuilder.Commit(GetManagedMeshData());
+}
+
+TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::UpdateBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& Config)
+{
+	FRealtimeMeshUpdateBuilder UpdateBuilder;
+
+	UpdateBuilder.AddBufferSetTask(BufferSetKey,
+	[Config](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSet& BufferSet)
+	{
+		BufferSet.UpdateConfig(UpdateContext, Config);
+	});
+
+	return UpdateBuilder.Commit(GetManagedMeshData());
+}
+
 TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::UpdateSectionRange(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshStreamRange& StreamRange)
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
@@ -852,17 +1381,46 @@ TArray<FRealtimeMeshBufferSetKey> URealtimeMeshManaged::GetBufferSets(const FRea
 {
 	FRealtimeMeshAccessor Accessor;
 
-	TArray<FRealtimeMeshBufferSetKey> SectionGroups;
+	TArray<FRealtimeMeshBufferSetKey> BufferSets;
 
 	Accessor.AddLODTask<FRealtimeMeshLODManaged>(LODKey,
-	[&SectionGroups](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLODManaged& LOD)
+	[&BufferSets](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshLODManaged& LOD)
 	{
-		SectionGroups = LOD.GetSectionGroupKeys(LockContext).Array();
+		BufferSets = LOD.GetBufferSetKeys(LockContext).Array();
 	});
 
 	Accessor.Execute(GetManagedMeshData());
 
-	return SectionGroups;
+	return BufferSets;
+}
+
+bool URealtimeMeshManaged::HasBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey) const
+{
+	bool bExists = false;
+
+	// A mesh task, not a buffer set task: a missing buffer set is an answer here, not an error to log.
+	FRealtimeMeshAccessor Accessor;
+	Accessor.AddMeshTask([&bExists, BufferSetKey](const FRealtimeMeshLockContext& LockContext, const FRealtimeMesh& Mesh)
+	{
+		bExists = Mesh.GetBufferSet(LockContext, BufferSetKey).IsValid();
+	});
+	Accessor.Execute(GetManagedMeshData());
+
+	return bExists;
+}
+
+bool URealtimeMeshManaged::HasSection(const FRealtimeMeshSectionKey& SectionKey) const
+{
+	bool bExists = false;
+
+	FRealtimeMeshAccessor Accessor;
+	Accessor.AddMeshTask([&bExists, SectionKey](const FRealtimeMeshLockContext& LockContext, const FRealtimeMesh& Mesh)
+	{
+		bExists = Mesh.GetSection(LockContext, SectionKey).IsValid();
+	});
+	Accessor.Execute(GetManagedMeshData());
+
+	return bExists;
 }
 
 TArray<FRealtimeMeshLODKey> URealtimeMeshManaged::GetLODs() const
@@ -893,10 +1451,10 @@ TArray<FRealtimeMeshSectionKey> URealtimeMeshManaged::GetSectionsInBufferSet(con
 
 	TArray<FRealtimeMeshSectionKey> Sections;
 
-	Accessor.AddSectionGroupTask<FRealtimeMeshBufferSetManaged>(BufferSetKey,
-	[&Sections](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetManaged& SectionGroup)
+	Accessor.AddBufferSetTask<FRealtimeMeshBufferSetManaged>(BufferSetKey,
+	[&Sections](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetManaged& BufferSet)
 	{
-		Sections = SectionGroup.GetSectionKeys(LockContext).Array();
+		Sections = BufferSet.GetSectionKeys(LockContext).Array();
 	});
 
 	Accessor.Execute(GetManagedMeshData());
@@ -914,6 +1472,33 @@ void URealtimeMeshManaged::UpdateSectionConfig(const FRealtimeMeshSectionKey& Se
 	const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
 {
 	ExecuteCallbackOnCompletion(UpdateSectionConfig(SectionKey, Config, bShouldCreateCollision), CompletionCallback);
+}
+
+void URealtimeMeshManaged::UpdateSectionConfigKeepCollision(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshSectionConfig& Config,
+	const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
+{
+	ExecuteCallbackOnCompletion(UpdateSectionConfigKeepCollision(SectionKey, Config), CompletionCallback);
+}
+
+void URealtimeMeshManaged::UpdateBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetConfig& Config,
+	const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
+{
+	ExecuteCallbackOnCompletion(UpdateBufferSetConfig(BufferSetKey, Config), CompletionCallback);
+}
+
+FRealtimeMeshBufferSetConfig URealtimeMeshManaged::GetBufferSetConfig(const FRealtimeMeshBufferSetKey& BufferSetKey) const
+{
+	FRealtimeMeshBufferSetConfig Config;
+
+	FRealtimeMeshAccessor Accessor;
+	Accessor.AddBufferSetTask(BufferSetKey,
+	[&Config](const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& BufferSet)
+	{
+		Config = BufferSet.GetConfig(LockContext);
+	});
+	Accessor.Execute(GetManagedMeshData());
+
+	return Config;
 }
 
 void URealtimeMeshManaged::RemoveSection(const FRealtimeMeshSectionKey& SectionKey, const FRealtimeMeshManagedCompletionCallback& CompletionCallback)
@@ -1026,10 +1611,10 @@ TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::RemoveSection(cons
 {
 	FRealtimeMeshUpdateBuilder UpdateBuilder;
 
-	UpdateBuilder.AddSectionGroupTask<FRealtimeMeshBufferSetManaged>(SectionKey,
-	[SectionKey](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetManaged& SectionGroup)
+	UpdateBuilder.AddBufferSetTask<FRealtimeMeshBufferSetManaged>(SectionKey,
+	[SectionKey](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSetManaged& BufferSet)
 	{
-		SectionGroup.RemoveSection(UpdateContext, SectionKey);
+		BufferSet.RemoveSection(UpdateContext, SectionKey);
 	});
 
 	return UpdateBuilder.Commit(GetManagedMeshData());
@@ -1042,7 +1627,7 @@ TFuture<ERealtimeMeshProxyUpdateStatus> URealtimeMeshManaged::RemoveBufferSet(co
 	UpdateBuilder.AddLODTask<FRealtimeMeshLODManaged>(BufferSetKey,
 	[BufferSetKey](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODManaged& LOD)
 	{
-		LOD.RemoveSectionGroup(UpdateContext, BufferSetKey);
+		LOD.RemoveBufferSet(UpdateContext, BufferSetKey);
 	});
 
 	return UpdateBuilder.Commit(GetManagedMeshData());
@@ -1172,10 +1757,8 @@ void URealtimeMeshManaged::PostLoad()
 {
 	Super::PostLoad();
 
-	// BodySetup is Transient, so after load OnRegister -> UpdateCollision runs with an
-	// unbuilt BodySetup and a saved mesh has no collision until the first runtime edit.
-	// Mark collision dirty here (mirroring PostDuplicate) so the end-of-frame update
-	// cooks the serialized CollisionConfig/SimpleGeometry/complex geometry once on load.
+	// BodySetup is transient, so cook the loaded collision once here or a saved mesh would have
+	// no collision until its first runtime edit.
 	if (!IsTemplate())
 	{
 		GetManagedMeshData()->MarkCollisionDirtyNoCallback();

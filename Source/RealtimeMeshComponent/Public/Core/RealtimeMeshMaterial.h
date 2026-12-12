@@ -8,9 +8,7 @@
 
 class UMaterialInterface;
 
-/* Material slot, including an optional name, and the material reference
- * that a section can then index to set the material on a mesh section
- */
+/* Named material slot that sections reference by index. */
 USTRUCT(BlueprintType)
 struct FRealtimeMeshMaterialSlot
 {

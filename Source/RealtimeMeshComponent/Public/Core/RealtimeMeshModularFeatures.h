@@ -8,9 +8,7 @@
 
 namespace RealtimeMesh
 {
-	/*
-	 * Helper to auto register/unregister a modular part of the interface
-	 */
+	/* Registers Type as a modular feature for the lifetime of this object. */
 	template<typename Type>
 	class TRealtimeMeshModularFeatureRegistration : FNoncopyable
 	{

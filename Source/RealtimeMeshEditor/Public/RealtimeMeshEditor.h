@@ -13,6 +13,8 @@ private:
 
 	TWeakPtr<SNotificationItem> LumenNotification;
 	FTimerHandle LumenUseCheckHandle;
+	FDelegateHandle OnMapOpenedHandle;
+	FDelegateHandle OnMapLoadHandle;
 	
 public:
     virtual void StartupModule() override;
@@ -32,9 +34,13 @@ private:
 	bool IsProVersion();
 
 	void SetupEditorTimer();
+	void ClearLumenUseTimer();
+
+	// Pro is installed, the user turned the notification off for good, or it has shown its maximum number of times.
+	bool CanNeverShowLumenNotification();
+	bool CanShowLumenNotificationNow();
 	
 	void ShowLumenNotification();
-	// Shared stamp-time + save + expire/fadeout body for the notification handlers below.
 	void DismissLumenNotification(int32 DeferDays, bool bSuppressPermanently);
 	void HandleLumenNotificationBuyNowClicked();
 	void HandleLumenNotificationLaterClicked();

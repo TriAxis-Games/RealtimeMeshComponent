@@ -5,7 +5,15 @@
 #include "RealtimeMeshCoreFwd.h"
 #include "Misc/Crc.h"
 #include "UObject/ObjectMacros.h"
+#include "UObject/Class.h"
 #include "RealtimeMeshKeys.generated.h"
+
+namespace RealtimeMesh
+{
+	// The slot for FRealtimeMeshBufferSetKey::CreateUnique: a different one on every call in this process (until 2^30
+	// calls), from the negative range below -2^30, which hand-picked slots don't use.
+	REALTIMEMESHCOMPONENT_API int32 AllocateUniqueKeySlot();
+}
 
 USTRUCT(BlueprintType)
 struct FRealtimeMeshLODKey
@@ -43,26 +51,24 @@ public:
 	friend struct FRealtimeMeshBufferSetKey;
 	friend struct FRealtimeMeshSectionKey;
 	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshLODKey& Key);
+
+	// Text export (property copy and paste, text serialization) writes every field. Exported against null defaults,
+	// fields are compared with zero, so a LOD or slot of 0 would be left out and import as INDEX_NONE.
+	REALTIMEMESHCOMPONENT_API bool ExportTextItem(FString& ValueStr, const FRealtimeMeshLODKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const;
+};
+
+template<>
+struct TStructOpsTypeTraits<FRealtimeMeshLODKey> : public TStructOpsTypeTraitsBase2<FRealtimeMeshLODKey>
+{
+	enum { WithExportTextItem = true };
 };
 
 /**
- * Identifies a buffer set inside a LOD. (The canonical C++ type retains the
- * older "SectionGroupKey" name to preserve the existing Blueprint API surface
- * — both UHT-generated Blueprint nodes and the UFUNCTION/UPROPERTY metadata
- * lock that name in. New C++ code is encouraged to use the more accurate
- * "BufferSet" terminology via the FRealtimeMeshBufferSetKey alias below.)
+ * Identifies a buffer set inside a LOD.
  *
- * Identity is the (LODIndex, SlotIndex) pair. The optional Name is friendly
- * metadata that callers can use for debugging, lookups, or migrating from the
- * older FName-only API; it does NOT participate in equality or hashing.
- *
- * In new code, callers supply SlotIndex explicitly (similar to UStaticMesh
- * material slot indices). For legacy callers that only have a FName, the
- * static Create(LODKey, FName) factory derives a stable SlotIndex via
- * FCrc::StrCrc32 so old code keeps working without modification. The mapping
- * is deterministic and stable across builds, so a name-based key and an
- * explicit-Index key matching that hash will compare equal — which is
- * intentional, so legacy and new code can interop on the same buffer set.
+ * Identity is (LODIndex, SlotIndex); the optional Name is metadata and does not affect
+ * equality or hashing. Create(LODKey, FName) derives SlotIndex from the name's CRC32, so a
+ * name-based key intentionally equals an explicit-index key with that value.
  */
 USTRUCT(BlueprintType)
 struct FRealtimeMeshBufferSetKey
@@ -92,12 +98,13 @@ public:
 		, SlotName(NAME_None)
 	{ }
 
-	FORCEINLINE bool IsValid() const { return LODIndex >= 0 && LODIndex < REALTIME_MESH_MAX_LODS && SlotIndex >= 0; }
+	// A key made by any factory, with a LOD in range. Name keys can have negative slots (half of all name CRCs).
+	FORCEINLINE bool IsValid() const { return LODIndex >= 0 && LODIndex < REALTIME_MESH_MAX_LODS && (SlotIndex != INDEX_NONE || SlotName != NAME_None); }
 
 	FORCEINLINE int32 Index() const { return SlotIndex; }
 	FORCEINLINE const FName& Name() const { return SlotName; }
 
-	// Legacy alias for code that used the previous "GroupName" accessor.
+	UE_DEPRECATED(5.8, "Use Name().")
 	FORCEINLINE const FName& GroupName() const { return SlotName; }
 
 	FORCEINLINE FRealtimeMeshLODKey LOD() const { return FRealtimeMeshLODKey(LODIndex); }
@@ -132,52 +139,52 @@ public:
 			+ TEXT("]");
 	}
 
-	// Primary new-API factory: caller supplies the slot Index explicitly.
 	static FRealtimeMeshBufferSetKey Create(const FRealtimeMeshLODKey& LODKey, int32 SlotIndex, FName SlotName = NAME_None)
 	{
 		return FRealtimeMeshBufferSetKey(LODKey, SlotIndex, SlotName);
 	}
 
-	// Legacy factory — derives a stable slot Index from the name's CRC32 so old
-	// FName-based callers continue to work. The CRC is on the wide-string form
-	// so the mapping is stable across runs/builds.
-	static FRealtimeMeshBufferSetKey Create(const FRealtimeMeshLODKey& LODKey, FName GroupName)
+	// Legacy name-based factory: slot index is the CRC32 of the name, stable across runs and builds.
+	static FRealtimeMeshBufferSetKey Create(const FRealtimeMeshLODKey& LODKey, FName BufferSetName)
 	{
-		const FString NameString = GroupName.ToString();
+		const FString NameString = BufferSetName.ToString();
 		const int32 Slot = static_cast<int32>(FCrc::StrCrc32(*NameString));
-		return FRealtimeMeshBufferSetKey(LODKey, Slot, GroupName);
+		return FRealtimeMeshBufferSetKey(LODKey, Slot, BufferSetName);
 	}
 
+	// A key no other CreateUnique call in this process returns. A key saved with a mesh in another run can come up
+	// again (rarely); URealtimeMeshSimple::CreateBufferSetUnique skips the slots its mesh holds.
 	static FRealtimeMeshBufferSetKey CreateUnique(const FRealtimeMeshLODKey& LODKey)
 	{
-		const FName UniqueName = FName(*(TEXT("Group_") + FGuid::NewGuid().ToString()));
-		return Create(LODKey, UniqueName);
+		const int32 Slot = RealtimeMesh::AllocateUniqueKeySlot();
+		const int32 Number = Slot & 0x3FFFFFFF;
+		return FRealtimeMeshBufferSetKey(LODKey, Slot, FName(TEXT("Group_Unique"), NAME_EXTERNAL_TO_INTERNAL(Number)));
 	}
 
 	friend struct FRealtimeMeshSectionKey;
 	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferSetKey& Key);
+
+	// Text export (property copy and paste, text serialization) writes every field. Exported against null defaults,
+	// fields are compared with zero, so a LOD or slot of 0 would be left out and import as INDEX_NONE.
+	REALTIMEMESHCOMPONENT_API bool ExportTextItem(FString& ValueStr, const FRealtimeMeshBufferSetKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const;
 };
 
-// Legacy name from the pre-BufferSet terminology, kept as a source-compatibility
-// alias (Blueprint graphs are covered by a CoreRedirect). New code should use
-// FRealtimeMeshBufferSetKey; this alias will be removed in a future release.
-using FRealtimeMeshSectionGroupKey = FRealtimeMeshBufferSetKey;
+template<>
+struct TStructOpsTypeTraits<FRealtimeMeshBufferSetKey> : public TStructOpsTypeTraitsBase2<FRealtimeMeshBufferSetKey>
+{
+	enum { WithExportTextItem = true };
+};
+
+// Blueprints use a CoreRedirect for the old struct name.
+using FRealtimeMeshSectionGroupKey UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetKey.") = FRealtimeMeshBufferSetKey;
 
 /**
  * Identifies a section inside a LOD.
  *
- * Identity is (LODIndex, Index). Name is friendly metadata.
- *
- * Unlike the old design, a section's key does NOT carry its parent buffer set.
- * That association lives on the section object (FRealtimeMeshSectionProxy and
- * FRealtimeMeshSection) as a mutable BufferSetIndex, so a section can be
- * rebound to a different buffer set at runtime without changing identity.
- *
- * Legacy callers that used Create(SectionGroupKey, FName) still compile; the
- * resulting key carries the Index derived from the name (so equality works
- * across legacy and new code), and the calling layer is responsible for
- * setting the section's BufferSetIndex to the group key's Index when creating
- * the section on the LOD.
+ * Identity is (LODIndex, buffer set it was created with, Index); Name is metadata. Sections of
+ * different buffer sets can share a name (every buffer set's poly group 0 is "Section_PolyGroup_0")
+ * and stay distinct. The section object keeps its own BufferSetIndex binding, so rebinding it
+ * doesn't change its key.
  */
 USTRUCT(BlueprintType)
 struct FRealtimeMeshSectionKey
@@ -194,12 +201,8 @@ private:
 	UPROPERTY(VisibleAnywhere, Category="RealtimeMesh|Key")
 	FName SlotName;
 
-	// Back-compat: the buffer-set slot the section was created against. The
-	// CANONICAL runtime binding lives on the section object (proxy/data) as a
-	// mutable BufferSetIndex and may differ from this if the section has been
-	// rebound. This field exists so legacy callers that do
-	// SectionKey.SectionGroup() to look up the section's group at creation
-	// time keep working. INDEX_NONE for keys constructed without a group.
+	// Buffer set the section was created against (INDEX_NONE if none); part of the identity. The
+	// section object's BufferSetIndex is authoritative for drawing and may differ after a rebind.
 	UPROPERTY(VisibleAnywhere, Category="RealtimeMesh|Key")
 	int32 BufferSetSlotIndex;
 
@@ -218,7 +221,8 @@ public:
 		, BufferSetSlotIndex(INDEX_NONE)
 	{ }
 
-	FORCEINLINE bool IsValid() const { return LODIndex >= 0 && LODIndex < REALTIME_MESH_MAX_LODS && SlotIndex >= 0; }
+	// A key made by any factory, with a LOD in range. Name keys can have negative slots (half of all name CRCs).
+	FORCEINLINE bool IsValid() const { return LODIndex >= 0 && LODIndex < REALTIME_MESH_MAX_LODS && (SlotIndex != INDEX_NONE || SlotName != NAME_None); }
 
 	FORCEINLINE int32 Index() const { return SlotIndex; }
 	FORCEINLINE const FName& Name() const { return SlotName; }
@@ -226,41 +230,39 @@ public:
 	FORCEINLINE FRealtimeMeshLODKey LOD() const { return FRealtimeMeshLODKey(LODIndex); }
 	FORCEINLINE operator FRealtimeMeshLODKey() const { return LOD(); }
 
-	// Back-compat accessor — returns the buffer-set the section was created with.
-	// The runtime-mutable binding on the section object may differ.
-	FORCEINLINE FRealtimeMeshBufferSetKey SectionGroup() const
+	// Buffer set the section was created with; the section object's binding may differ.
+	FORCEINLINE FRealtimeMeshBufferSetKey BufferSet() const
 	{
 		return FRealtimeMeshBufferSetKey::Create(LOD(), BufferSetSlotIndex);
 	}
 
-	// Back-compat implicit conversion to FRealtimeMeshBufferSetKey. Many legacy
-	// callsites pass a section key where a buffer-set key is expected and rely on
-	// the section's buffer-set association being inferred. New code should call
-	// SectionGroup() explicitly to make the lookup intent clear.
-	FORCEINLINE operator FRealtimeMeshBufferSetKey() const { return SectionGroup(); }
+	UE_DEPRECATED(5.8, "Use BufferSet().")
+	FORCEINLINE FRealtimeMeshBufferSetKey SectionGroup() const { return BufferSet(); }
+
+	// Back-compat implicit conversion; prefer calling BufferSet() explicitly.
+	FORCEINLINE operator FRealtimeMeshBufferSetKey() const { return BufferSet(); }
 
 	FORCEINLINE bool IsPartOf(const FRealtimeMeshLODKey& InLOD) const
 	{
 		return LOD() == InLOD;
 	}
 
-	FORCEINLINE bool IsPartOf(const FRealtimeMeshBufferSetKey& InSectionGroup) const
+	FORCEINLINE bool IsPartOf(const FRealtimeMeshBufferSetKey& InBufferSet) const
 	{
-		return LODIndex == InSectionGroup.LOD().Index() && BufferSetSlotIndex == InSectionGroup.Index();
+		return LODIndex == InBufferSet.LOD().Index() && BufferSetSlotIndex == InBufferSet.Index();
 	}
 
 	FORCEINLINE bool IsPolyGroupKey() const
 	{
-		// Stack-allocated name expansion avoids the heap FString that
-		// FName::ToString() would allocate on every call.
+		// FNameBuilder avoids FName::ToString()'s heap allocation.
 		FNameBuilder Builder(SlotName);
 		return Builder.ToView().StartsWith(TEXT("Section_PolyGroup"));
 	}
 
-	// Identity by (LODIndex, SlotIndex). Name and BufferSetSlotIndex are metadata.
+	// Identity by (LODIndex, BufferSetSlotIndex, SlotIndex). Name is metadata.
 	FORCEINLINE bool operator==(const FRealtimeMeshSectionKey& Other) const
 	{
-		return LODIndex == Other.LODIndex && SlotIndex == Other.SlotIndex;
+		return LODIndex == Other.LODIndex && BufferSetSlotIndex == Other.BufferSetSlotIndex && SlotIndex == Other.SlotIndex;
 	}
 
 	FORCEINLINE bool operator!=(const FRealtimeMeshSectionKey& Other) const
@@ -270,30 +272,26 @@ public:
 
 	friend FORCEINLINE uint32 GetTypeHash(const FRealtimeMeshSectionKey& Key)
 	{
-		return HashCombine(GetTypeHash(Key.SlotIndex), GetTypeHash(Key.LODIndex));
+		return HashCombine(HashCombine(GetTypeHash(Key.SlotIndex), GetTypeHash(Key.BufferSetSlotIndex)), GetTypeHash(Key.LODIndex));
 	}
 
 	FString ToString() const
 	{
 		return TEXT("[LODKey:") + FString::FromInt(LODIndex)
+			+ TEXT(", BufferSetKey:") + FString::FromInt(BufferSetSlotIndex)
 			+ TEXT(", SectionKey:") + FString::FromInt(SlotIndex)
 			+ (SlotName != NAME_None ? (TEXT("(") + SlotName.ToString() + TEXT(")")) : FString())
 			+ TEXT("]");
 	}
 
-	// New-API factory: caller supplies the slot Index explicitly. BufferSetSlotIndex
-	// is independent — section is not bound to any buffer set by this factory; bind
-	// at create-on-LOD time via the BufferSetIndex parameter, or later via the
-	// section object's SetBufferSetIndex method.
+	// Does not bind a buffer set; bind when creating the section on the LOD or via SetBufferSetIndex.
 	static FRealtimeMeshSectionKey Create(const FRealtimeMeshLODKey& LODKey, int32 SlotIndex, FName SlotName = NAME_None, int32 BufferSetSlotIndex = INDEX_NONE)
 	{
 		return FRealtimeMeshSectionKey(LODKey, SlotIndex, SlotName, BufferSetSlotIndex);
 	}
 
-	// Legacy factories: take a buffer-set key and a section name. The buffer-set
-	// slot index is recorded for back-compat (so SectionGroup() returns it). The
-	// section's runtime BufferSetIndex on the section OBJECT is also wired to
-	// this same index by FRealtimeMeshLODProxy::CreateSectionIfNotExists.
+	// Legacy factories: slot index is the name's CRC32; the buffer set is recorded for BufferSet()
+	// and FRealtimeMeshLODProxy::CreateSectionIfNotExists binds the section object to it.
 	static FRealtimeMeshSectionKey Create(const FRealtimeMeshBufferSetKey& BufferSetKey, FName SectionName)
 	{
 		const FString NameString = SectionName.ToString();
@@ -303,10 +301,11 @@ public:
 
 	static FRealtimeMeshSectionKey Create(const FRealtimeMeshBufferSetKey& BufferSetKey, int32 SectionID)
 	{
-		// Old "ID" overload — kept for back-compat. The name is synthesized like before.
 		return Create(BufferSetKey, FName(*(TEXT("Section_") + FString::FromInt(SectionID))));
 	}
 
+	// A key from a new unique name. Sections save only their name and get their slot back from it, so the slot is the
+	// name's CRC, as for every name key.
 	static FRealtimeMeshSectionKey CreateUnique(const FRealtimeMeshBufferSetKey& BufferSetKey)
 	{
 		return Create(BufferSetKey, FName(*(TEXT("Section_") + FGuid::NewGuid().ToString())));
@@ -318,4 +317,14 @@ public:
 	}
 
 	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshSectionKey& Key);
+
+	// Text export (property copy and paste, text serialization) writes every field. Exported against null defaults,
+	// fields are compared with zero, so a LOD or slot of 0 would be left out and import as INDEX_NONE.
+	REALTIMEMESHCOMPONENT_API bool ExportTextItem(FString& ValueStr, const FRealtimeMeshSectionKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const;
+};
+
+template<>
+struct TStructOpsTypeTraits<FRealtimeMeshSectionKey> : public TStructOpsTypeTraitsBase2<FRealtimeMeshSectionKey>
+{
+	enum { WithExportTextItem = true };
 };

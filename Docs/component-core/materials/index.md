@@ -7,8 +7,6 @@ Materials on a Realtime Mesh work in two layers.
 
 The `URealtimeMesh` object owns a list of **material slots**, each a name plus a material. Every section references one slot by its index. On top of that, because `URealtimeMeshComponent` is a `UMeshComponent`, the standard per-component material override system still applies.
 
-This page covers both layers and how they resolve.
-
 ## Material slots on the mesh
 
 A material slot is an `FRealtimeMeshMaterialSlot`: a `SlotName` and a `Material`. Sections do not hold a material directly. They store the *index* of the slot they draw with, in `FRealtimeMeshSectionConfig::MaterialSlot`.
@@ -23,7 +21,7 @@ URealtimeMeshSimple* RealtimeMesh =
 RealtimeMesh->SetupMaterialSlot(0, "PrimaryMaterial", SomeMaterialInterface);
 ```
 
-`SetupMaterialSlot(int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial = nullptr)` creates or replaces the slot at that index. The material is optional. The examples routinely register a named slot with no material at all, using `SetupMaterialSlot(0, "DefaultMaterial")`, and let it get assigned in the details panel later.
+`SetupMaterialSlot(int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial = nullptr)` creates or replaces the slot at that index. The material is optional, so you can register a named slot and assign the material in the details panel later. A slot name of `None` makes an unnamed slot, which `GetMaterialIndex` won't find.
 
 To size the list directly:
 
@@ -31,9 +29,7 @@ To size the list directly:
 RealtimeMesh->SetNumMaterialSlots(3);
 ```
 
-Growing adds empty, unnamed slots. Shrinking drops the trailing ones and forgets their names.
-
-One deliberate design choice worth knowing: if you shrink the list below a slot index that a live section still points at, that section falls back to the engine's default material rather than erroring. Things look wrong, but nothing breaks.
+Growing adds empty, unnamed slots. Shrinking drops the trailing ones. A section pointing at a slot that no longer exists renders with the engine default material.
 
 ### Querying slots
 
@@ -56,12 +52,12 @@ TArray<FRealtimeMeshMaterialSlot> Slots  = RealtimeMesh->GetMaterialSlots();
 
 A section renders with `FRealtimeMeshSectionConfig::MaterialSlot`, an index into the mesh's slot list.
 
-As covered in [Buffer Sets & Sections](../sections/), sections created automatically for poly groups start with their material slot set to their poly group number. You change that with `UpdateSectionConfig`:
+As covered in [Buffer Sets & Sections](../sections/), sections created automatically for poly groups start with their material slot set to their poly group number, so poly group 1 draws with slot 1. You change that with `UpdateSectionConfigKeepCollision`, which leaves the section's collision setting alone:
 
 ```cpp
-// Point the first auto-created section at material slot 0.
-RealtimeMesh->UpdateSectionConfig(
-    FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0),
+// Draw the section for poly group 1 with material slot 0.
+RealtimeMesh->UpdateSectionConfigKeepCollision(
+    FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 1),
     FRealtimeMeshSectionConfig(0));
 ```
 
@@ -71,7 +67,7 @@ So the full path from a triangle to a material is: the section's `MaterialSlot` 
 
 `URealtimeMeshComponent` is a `UMeshComponent`, so Unreal's normal per-component override system works here too. `SetMaterial(index, material)`, inherited from `UPrimitiveComponent`, stores an override on the component, exactly as it does on a static mesh component.
 
-Resolution is layered. The component prefers its own override and falls back to the mesh's slot (from `Public/RealtimeMeshComponent.h`):
+Resolution is layered. The component prefers its own override and falls back to the mesh's slot:
 
 ```cpp
 // URealtimeMeshComponent::GetMaterial(ElementIndex):
@@ -79,6 +75,8 @@ Resolution is layered. The component prefers its own override and falls back to 
 //   2. Otherwise fall back to the mesh's slot: RealtimeMesh->GetMaterial(ElementIndex).
 //   3. Otherwise nullptr.
 ```
+
+With Pro, a component that draws its mesh through Nanite returns the material's **Nanite override material** instead, when the material has one, as static mesh components do (unless `r.Nanite.MaterialOverrides` is 0). `GetNaniteAuditMaterial(ElementIndex)` gives you the material from steps 1 and 2, before any Nanite override. See [Nanite](../../rendering/nanite/).
 
 `GetNumMaterials()` on the component returns whichever is larger, its own override count or the mesh's slot count, so overrides can extend past the slots the mesh declares. The component also forwards the name lookups (`GetMaterialIndex`, `GetMaterialSlotName`, `GetMaterialSlotNames`, `IsMaterialSlotNameValid`), which is what makes name-based access work through the component and in the details panel.
 

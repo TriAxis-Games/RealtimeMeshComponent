@@ -10,8 +10,8 @@ ARealtimeMeshExample_Simple_ComponentSetup::ARealtimeMeshExample_Simple_Componen
 {
 	PrimaryActorTick.bCanEverTick = false;
 
-	// Create and configure the component ourselves, then make it the root. This is exactly what
-	// ARealtimeMeshActor does internally — replicate it when adding a mesh to your own actor type.
+	// Create and configure the component, then make it the root. This is what ARealtimeMeshActor
+	// does internally; copy it when adding a mesh to your own actor type.
 	RealtimeMeshComponent = CreateDefaultSubobject<URealtimeMeshComponent>(TEXT("RealtimeMeshComponent"));
 	RealtimeMeshComponent->SetMobility(EComponentMobility::Movable);
 	RealtimeMeshComponent->SetGenerateOverlapEvents(false);
@@ -33,33 +33,29 @@ void ARealtimeMeshExample_Simple_ComponentSetup::OnConstruction(const FTransform
 	Builder.EnablePolyGroups();
 
 	const int32 V0 = Builder.AddVertex(FVector3f(-50.0f, 0.0f, 0.0f))
-		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
+		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 0.0f), FVector3f(1.0f, 0.0f, 0.0f))
 		.SetColor(FColor::Red)
 		.SetTexCoord(FVector2f(0.0f, 0.0f));
 
 	const int32 V1 = Builder.AddVertex(FVector3f(0.0f, 0.0f, 100.0f))
-		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
+		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 0.0f), FVector3f(1.0f, 0.0f, 0.0f))
 		.SetColor(FColor::Green)
 		.SetTexCoord(FVector2f(0.5f, 1.0f));
 
-	const int32 V2 = Builder.AddVertex(FVector3f(50.0, 0.0, 0.0))
-		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
+	const int32 V2 = Builder.AddVertex(FVector3f(50.0f, 0.0f, 0.0f))
+		.SetNormalAndTangent(FVector3f(0.0f, -1.0f, 0.0f), FVector3f(1.0f, 0.0f, 0.0f))
 		.SetColor(FColor::Blue)
 		.SetTexCoord(FVector2f(1.0f, 0.0f));
 
 	Builder.AddTriangle(V0, V1, V2, 0);
 	Builder.AddTriangle(V2, V1, V0, 1);
 
+	// The sections created for poly groups 0 and 1 draw with material slots 0 and 1.
 	RealtimeMesh->SetupMaterialSlot(0, "PrimaryMaterial");
 	RealtimeMesh->SetupMaterialSlot(1, "SecondaryMaterial");
 
 	const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(0, FName("Triangle"));
-	const FRealtimeMeshSectionKey PolyGroup0SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0);
-	const FRealtimeMeshSectionKey PolyGroup1SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 1);
 
-	// This variant shows passing an explicit section-group config (Static draw type).
-	RealtimeMesh->CreateBufferSet(GroupKey, StreamSet, FRealtimeMeshBufferSetConfig(ERealtimeMeshSectionDrawType::Static));
-
-	RealtimeMesh->UpdateSectionConfig(PolyGroup0SectionKey, FRealtimeMeshSectionConfig(0));
-	RealtimeMesh->UpdateSectionConfig(PolyGroup1SectionKey, FRealtimeMeshSectionConfig(1));
+	// This variant passes an explicit buffer set config (Static draw type).
+	RealtimeMesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet), FRealtimeMeshBufferSetConfig(ERealtimeMeshSectionDrawType::Static));
 }

@@ -2,6 +2,7 @@
 
 #include "RenderProxy/RealtimeMeshDebugVertexFactory.h"
 #include "Engine/Engine.h"
+#include "Misc/App.h"
 #include "MeshMaterialShader.h"
 #include "ShaderParameterUtils.h"
 #include "DataDrivenShaderPlatformInfo.h"
@@ -9,32 +10,39 @@
 #include "MeshDrawShaderBindings.h"
 #include "RenderProxy/RealtimeMeshProxyShared.h"
 #include "GlobalRenderResources.h"
-
-// Declare external console variables from ComponentProxy.cpp
-extern TAutoConsoleVariable<int32> CVarRealtimeMeshShowNormals;
-extern TAutoConsoleVariable<int32> CVarRealtimeMeshShowTangents; 
-extern TAutoConsoleVariable<int32> CVarRealtimeMeshShowBinormals;
-extern TAutoConsoleVariable<float> CVarRealtimeMeshDebugLineLength;
+#include "RenderProxy/RealtimeMeshBufferCreation.h"
+#include "RenderProxy/RealtimeMeshGPUScene.h"
 
 namespace RealtimeMesh
 {
-	//////////////////////////////////////////////////////////////////////////
-	// Debug Line Index Buffer Implementation
+	namespace
+	{
+		// Global so that scene proxies gathering on parallel tasks share it without racing to create it.
+		TGlobalResource<FRealtimeMeshDebugLineIndexBuffer> GRealtimeMeshDebugLineIndexBuffer;
+	}
+
+	TSharedPtr<FRealtimeMeshDebugLineIndexBuffer> FRealtimeMeshDebugLineIndexBuffer::Get()
+	{
+		return MakeShareable(&GRealtimeMeshDebugLineIndexBuffer, [](FRealtimeMeshDebugLineIndexBuffer*) {});
+	}
 
 	void FRealtimeMeshDebugLineIndexBuffer::InitRHI(FRHICommandListBase& RHICmdList)
 	{
+		// The global instance is initialized with the RHI; nothing draws debug lines in a process that never renders.
+		if (!FApp::CanEverRender())
+		{
+			return;
+		}
+
 		const uint32 NumIndices = MaxDebugVertices * 2;
 
-#if RMC_ENGINE_ABOVE_5_6
-		FRHIBufferCreateDesc IndexBufferDesc = FRHIBufferCreateDesc::CreateIndex(TEXT("RealtimeMeshDebugLineIndexBuffer"))
-			.SetStride(sizeof(uint16))
-			.SetSize(NumIndices * sizeof(uint16))
-			.SetUsage(BUF_Static);		
-		IndexBufferRHI = RHICmdList.CreateBuffer(IndexBufferDesc);
-#else		
-		FRHIResourceCreateInfo CreateInfo(TEXT("RealtimeMeshDebugLineIndexBuffer"));
-		IndexBufferRHI = RHICmdList.CreateIndexBuffer(sizeof(uint16), NumIndices * sizeof(uint16), BUF_Static, CreateInfo);
-#endif
+		FRealtimeMeshBufferCreateParams Params;
+		Params.DebugName = TEXT("RealtimeMeshDebugLineIndexBuffer");
+		Params.Size = NumIndices * sizeof(uint16);
+		Params.Stride = sizeof(uint16);
+		Params.Usage = BUF_Static | BUF_IndexBuffer;
+		Params.InitialState = ERHIAccess::VertexOrIndexBuffer;
+		IndexBufferRHI = CreateRealtimeMeshBuffer(RHICmdList, Params);
 		
 		// Linear indices [0, 1, 2, ...]; the shader derives each line's start/end vertex.
 		uint16* IndexData = static_cast<uint16*>(RHICmdList.LockBuffer(IndexBufferRHI, 0, NumIndices * sizeof(uint16), RLM_WriteOnly));
@@ -58,8 +66,10 @@ namespace RealtimeMesh
 
 	bool FRealtimeMeshDebugVertexFactory::ShouldCompilePermutation(const FVertexFactoryShaderPermutationParameters& Parameters)
 	{
-		return (Parameters.MaterialParameters.MaterialDomain == MD_Surface ||
-			    Parameters.MaterialParameters.MaterialDomain == MD_DeferredDecal) &&
+		// Only drawn with the engine's vertex color and wireframe debug materials, all surface materials. Not
+		// bIsSpecialEngineMaterial: the vertex color ones aren't special engine materials, and no special engine
+		// material shows vertex colors.
+		return Parameters.MaterialParameters.MaterialDomain == MD_Surface &&
 		       Parameters.MaterialParameters.bIsUsedWithStaticLighting == false &&
 		       IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
 	}
@@ -72,8 +82,7 @@ namespace RealtimeMesh
 		}
 
 		// Must match the scene proxy's bVFRequiresPrimitiveUniformBuffer decision or GPUScene binding breaks.
-		const bool bVFSupportsPrimitiveSceneData = Parameters.VertexFactoryType->SupportsPrimitiveIdStream() && UseGPUScene(Parameters.Platform, GetMaxSupportedFeatureLevel(Parameters.Platform));
-		OutEnvironment.SetDefine(TEXT("VF_SUPPORTS_PRIMITIVE_SCENE_DATA"), bVFSupportsPrimitiveSceneData);
+		OutEnvironment.SetDefine(TEXT("VF_SUPPORTS_PRIMITIVE_SCENE_DATA"), VertexFactoryTypeUsesGPUScene(Parameters.VertexFactoryType, Parameters.Platform));
 
 		OutEnvironment.SetDefine(TEXT("REALTIME_MESH_DEBUG_VERTEX_FACTORY"), 1);
 		OutEnvironment.SetDefine(TEXT("SHOW_NORMALS"), 1);
@@ -86,8 +95,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshDebugVertexFactory::ValidateCompiledResult(const FVertexFactoryType* Type, EShaderPlatform Platform, const FShaderParameterMap& ParameterMap, TArray<FString>& OutErrors)
 	{
-		if (Type->SupportsPrimitiveIdStream() 
-			&& UseGPUScene(Platform, GetMaxSupportedFeatureLevel(Platform)) 
+		if (VertexFactoryTypeUsesGPUScene(Type, Platform)
 			&& !IsMobilePlatform(Platform) // On mobile VS may use PrimitiveUB while GPUScene is enabled
 			&& ParameterMap.ContainsParameterAllocation(FPrimitiveUniformShaderParameters::FTypeInfo::GetStructMetadata()->GetShaderVariableName()))
 		{
@@ -147,13 +155,6 @@ namespace RealtimeMesh
 
 		UniformBuffer = CreateDebugVertexFactoryUniformBuffer();
 
-		// Shared across all debug factories; lazily initialized on first use.
-		DebugIndexBuffer = FRealtimeMeshDebugLineIndexBuffer::Get();
-		if (!DebugIndexBuffer->IsInitialized())
-		{
-			DebugIndexBuffer->InitResource(RHICmdList);
-		}
-
 		InitResource(RHICmdList);
 	}
 
@@ -182,9 +183,9 @@ namespace RealtimeMesh
 		}
 
 		// Primitive ID stream must match the scene proxy's bVFRequiresPrimitiveUniformBuffer setting.
-		if (GetType()->SupportsPrimitiveIdStream() && UseGPUScene(GMaxRHIShaderPlatform, GetFeatureLevel()))
+		if (VertexFactoryTypeUsesGPUScene(GetType(), GetFeatureLevel()))
 		{
-			AddPrimitiveIdStreamElement(EVertexInputStreamType::Default, Elements, 13, 13);
+			RMC_ADD_PRIMITIVE_ID_STREAM_ELEMENT(EVertexInputStreamType::Default, Elements, 13);
 		}
 
 		check(Elements.Num() > 0);
@@ -219,42 +220,31 @@ namespace RealtimeMesh
 		bDepthOnly = false;
 		bMatrixInverted = false;
 
-		check(DebugIndexBuffer.IsValid() && DebugIndexBuffer->IsInitialized());
+		check(GRealtimeMeshDebugLineIndexBuffer.IsInitialized());
 
-		return *DebugIndexBuffer;
+		return GRealtimeMeshDebugLineIndexBuffer;
 	}
 
 	TUniformBufferRef<FLocalVertexFactoryUniformShaderParameters> FRealtimeMeshDebugVertexFactory::CreateDebugVertexFactoryUniformBuffer() const
 	{
 		FLocalVertexFactoryUniformShaderParameters UniformParameters;
 
-		const bool bShowNormals = CVarRealtimeMeshShowNormals.GetValueOnRenderThread() != 0;
-		const bool bShowTangents = CVarRealtimeMeshShowTangents.GetValueOnRenderThread() != 0;
-		const bool bShowBinormals = CVarRealtimeMeshShowBinormals.GetValueOnRenderThread() != 0;
-		const float DebugLineLength = CVarRealtimeMeshDebugLineLength.GetValueOnRenderThread();
-		
-		// Pack debug parameters into VertexFetch_Parameters:
-		// x = vertex offset (0 for debug)
-		// y = debug mode bitmask (1=normals, 2=tangents, 4=binormals)  
-		// z = debug line length (as int, will be converted back to float in shader)
-		// w = number of active debug channels
-		uint32 DebugModeBitmask = 0;
-		uint32 NumActiveChannels = 0;
-		if (bShowNormals) { DebugModeBitmask |= 1; NumActiveChannels++; }
-		if (bShowTangents) { DebugModeBitmask |= 2; NumActiveChannels++; }
-		if (bShowBinormals) { DebugModeBitmask |= 4; NumActiveChannels++; }
+		// VertexFetch_Parameters: x = vertex offset, y = mode bitmask (1=normals, 2=tangents, 4=binormals),
+		// z = line length (float bits as uint), w = number of active channels.
+		const uint32 DebugModeBitmask = DebugMode & (Normals | Tangents | Binormals);
+		const uint32 NumActiveChannels = FMath::CountBits(DebugModeBitmask);
 		
 		UniformParameters.VertexFetch_Parameters = FIntVector4(
-			0,  // x = vertex offset
-			DebugModeBitmask, // y = debug mode bitmask
-			*(uint32*)&DebugLineLength, // z = debug line length (float as uint32)
-			NumActiveChannels // w = number of active channels
+			0,
+			DebugModeBitmask,
+			FMath::AsUInt(LineLength),
+			NumActiveChannels
 		);
 		
 		UniformParameters.VertexFetch_PositionBuffer = Data.PositionComponentSRV ? Data.PositionComponentSRV : GNullColorVertexBuffer.VertexBufferSRV.GetReference();
 		UniformParameters.VertexFetch_PreSkinPositionBuffer = Data.PositionComponentSRV ? Data.PositionComponentSRV : GNullColorVertexBuffer.VertexBufferSRV.GetReference();
 		UniformParameters.VertexFetch_PackedTangentsBuffer = Data.TangentsSRV ? Data.TangentsSRV : GNullColorVertexBuffer.VertexBufferSRV.GetReference();
-		UniformParameters.VertexFetch_TexCoordBuffer = GNullColorVertexBuffer.VertexBufferSRV.GetReference(); // Debug doesn't use tex coords
+		UniformParameters.VertexFetch_TexCoordBuffer = GNullColorVertexBuffer.VertexBufferSRV.GetReference();
 		UniformParameters.VertexFetch_ColorComponentsBuffer = Data.ColorComponentsSRV ? Data.ColorComponentsSRV : GNullColorVertexBuffer.VertexBufferSRV.GetReference();
 
 		UniformParameters.LODLightmapDataIndex = 0;
@@ -270,20 +260,12 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshDebugVertexFactory::RefreshUniformBuffer()
 	{
-		// PROXY-F16: the uniform buffer packs the debug params (mode bitmask + line
-		// length) read from the debug CVars at build time. When a cached VF is reused
-		// after those params change, rebuild it so the new params are actually
-		// consumed (SetDebugMode/SetLineLength alone only update members nothing
-		// reads). Same construction as Initialize (see CreateDebugVertexFactoryUniformBuffer).
 		UniformBuffer = CreateDebugVertexFactoryUniformBuffer();
 	}
 
-	//////////////////////////////////////////////////////////////////////////
-	// Shader Parameters
-
 	void FRealtimeMeshDebugVertexFactoryShaderParameters::Bind(const FShaderParameterMap& ParameterMap)
 	{
-		// No individual parameters to bind - using uniform buffer approach
+		// Nothing to bind; everything is in the uniform buffer.
 	}
 
 	void FRealtimeMeshDebugVertexFactoryShaderParameters::GetElementShaderBindings(
@@ -299,7 +281,6 @@ namespace RealtimeMesh
 	{
 		const FRealtimeMeshDebugVertexFactory* DebugVF = static_cast<const FRealtimeMeshDebugVertexFactory*>(VertexFactory);
 		
-		// Bind the LocalVF uniform buffer that contains vertex fetch parameters
 		FRHIUniformBuffer* VertexFactoryUniformBuffer = DebugVF->GetUniformBuffer();
 		if (VertexFactoryUniformBuffer)
 		{
@@ -312,14 +293,12 @@ using namespace RealtimeMesh;
 
 IMPLEMENT_TYPE_LAYOUT(FRealtimeMeshDebugVertexFactoryShaderParameters);
 
-// Register the vertex factory parameter type for proper uniform buffer binding
 IMPLEMENT_VERTEX_FACTORY_PARAMETER_TYPE(FRealtimeMeshDebugVertexFactory, SF_Vertex, FRealtimeMeshDebugVertexFactoryShaderParameters);
 
-// Register the vertex factory type
 IMPLEMENT_VERTEX_FACTORY_TYPE(FRealtimeMeshDebugVertexFactory, "/Plugin/RealtimeMeshComponent/RealtimeMeshDebugVertexFactory.ush",
 	EVertexFactoryFlags::UsedWithMaterials
 	| EVertexFactoryFlags::SupportsDynamicLighting
 	| EVertexFactoryFlags::SupportsPositionOnly
-	| EVertexFactoryFlags::SupportsPrimitiveIdStream
+	| VertexFactorySupportsGPUSceneFlag
 	| EVertexFactoryFlags::SupportsManualVertexFetch
 );

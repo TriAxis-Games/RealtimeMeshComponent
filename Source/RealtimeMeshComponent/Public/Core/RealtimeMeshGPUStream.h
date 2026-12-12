@@ -12,37 +12,24 @@
 namespace RealtimeMesh
 {
 	/**
-	 * GPU-only stream: format and element count declared on the CPU side, the
-	 * actual buffer lives on the GPU. The wrapped FBufferRHIRef may be empty at
-	 * construction (e.g., the caller will populate it later via a compute job)
-	 * and assigned via SetBuffer before the stream is shipped to the render
-	 * proxy.
+	 * GPU-only stream: format and element count are declared on the CPU, the buffer lives
+	 * on the GPU. The buffer may be empty at construction and assigned via SetBuffer before
+	 * the stream is sent to the proxy.
 	 *
-	 * Constraints, by design:
-	 *   - Not resizable. ElementCount is fixed at construction.
-	 *   - Cannot join an FRealtimeMeshStreamLinkage. Linkage::BindStream takes
-	 *     FRealtimeMeshStream& (the CPU concrete) by signature, so this is a
-	 *     compile-time exclusion.
-	 *   - Not serializable. There are no CPU bytes to write to an archive.
-	 *   - GPU->CPU readback is not yet supported.
-	 *
-	 * Render-path note: the default vertex factory binds the well-known stream
-	 * keys (Position, Tangents, TexCoords, Color, and the index streams). A GPU
-	 * stream registered under one of those keys will work end-to-end. A GPU
-	 * stream registered under a custom user-defined key is held by the proxy
-	 * but is not consumed by the default vertex factory — wiring custom keys
-	 * to vertex factory inputs is a future pass.
+	 * Not resizable, not serializable, no GPU->CPU readback, and cannot join a linkage
+	 * (BindStream only accepts FRealtimeMeshStream). Only well-known stream keys are bound
+	 * by the default vertex factory.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshGPUStream final : public IRealtimeMeshStream
 	{
 	private:
 		FRealtimeMeshStreamKey Key;
 		FRealtimeMeshBufferLayout Layout;
+		// Rows, not per-row elements.
 		int32 ElementCount;
 		EBufferUsageFlags Usage;
 		FBufferRHIRef Buffer;
-		// Row stride = ElementStride * NumElements. uint16 because large layouts
-		// (e.g. FVector4d x 8 = 256 bytes) overflow a uint8 to 0.
+		// uint16: large layouts (e.g. FVector4d x 8 = 256 bytes) overflow uint8.
 		uint16 Stride;
 
 	public:
@@ -64,7 +51,6 @@ namespace RealtimeMesh
 
 		virtual ~FRealtimeMeshGPUStream() override = default;
 
-		// IRealtimeMeshStream
 		virtual const FRealtimeMeshStreamKey& GetStreamKey() const override { return Key; }
 		virtual const FRealtimeMeshBufferLayout& GetLayout() const override { return Layout; }
 		virtual int32 GetStride() const override { return Stride; }

@@ -1,0 +1,62 @@
+{
+  "label": "RealtimeMesh",
+  "items": [
+    { "label": "Overview", "link": "" },
+    { "label": "Getting Started", "items": [
+      { "label": "Installation", "link": "installation/" },
+      { "label": "Quickstart", "link": "quickstart/" }
+    ] },
+    { "label": "Key Concepts", "items": [
+      { "label": "Overview", "link": "keyconcepts/" },
+      { "label": "Meshes", "link": "keyconcepts/meshes/" },
+      { "label": "Streams", "link": "keyconcepts/streams/" },
+      { "label": "Stream Builder", "link": "keyconcepts/stream-builder/" },
+      { "label": "Stream Linkage", "link": "keyconcepts/stream-linkage/" },
+      { "label": "Stream Set", "link": "keyconcepts/stream-set/" },
+      { "label": "Mesh Builder Local", "link": "keyconcepts/mesh-local-builder/" },
+      { "label": "Glossary", "link": "keyconcepts/glossary/" }
+    ] },
+    { "label": "Component Core", "items": [
+      { "label": "Overview", "link": "component-core/" },
+      { "label": "Structure", "link": "component-core/structure/" },
+      { "label": "Sections", "link": "component-core/sections/" },
+      { "label": "Materials", "link": "component-core/materials/" },
+      { "label": "Levels of Detail", "link": "component-core/lods/" },
+      { "label": "Updating Mesh Data", "link": "component-core/updating-mesh-data/" },
+      { "label": "Collision", "link": "component-core/collision/" },
+      { "label": "Heightfield Collision", "link": "component-core/heightfield-collision/" },
+      { "label": "Instanced Meshes", "link": "component-core/instancing/" }
+    ] },
+    { "label": "Mesh Types", "items": [
+      { "label": "Overview", "link": "mesh-types/" },
+      { "label": "Simple", "link": "mesh-types/realtime-mesh-simple/" },
+      { "label": "Procedural", "link": "mesh-types/realtime-mesh-procedural/" },
+      { "label": "Dynamic", "link": "mesh-types/realtime-mesh-dynamic/" },
+      { "label": "Constructed", "link": "mesh-types/realtime-mesh-constructed/" }
+    ] },
+    { "label": "Examples", "link": "examples/" },
+    { "label": "Mesh Tools", "items": [
+      { "label": "Overview", "link": "mesh-tools/" },
+      { "label": "Basic Shapes", "link": "mesh-tools/basic-shapes/" },
+      { "label": "Loading Meshes", "link": "mesh-tools/loading-meshes/" },
+      { "label": "Converting Static Meshes", "link": "mesh-tools/converting-static-meshes/" },
+      { "label": "Converting Dynamic Meshes", "link": "mesh-tools/converting-dynamic-meshes/" },
+      { "label": "Mesh Optimization", "link": "mesh-tools/mesh-optimization/" }
+    ] },
+    { "label": "Rendering", "items": [
+      { "label": "Overview", "link": "rendering/" },
+      { "label": "Runtime Nanite", "link": "rendering/nanite/" },
+      { "label": "Distance Fields", "link": "rendering/distance-fields/" },
+      { "label": "Lumen Cards", "link": "rendering/lumen-cards/" }
+    ] },
+    { "label": "Advanced", "items": [
+      { "label": "Overview", "link": "advanced/" },
+      { "label": "Custom Providers", "link": "advanced/custom-providers/" },
+      { "label": "Spatial Streaming", "link": "advanced/spatial-streaming/" },
+      { "label": "Compute Providers", "link": "advanced/compute-providers/" },
+      { "label": "PCG Nodes", "link": "advanced/pcg/" },
+      { "label": "Mesh Replication", "link": "advanced/mesh-replication/" }
+    ] },
+    { "label": "Migration Notes", "link": "migration/" }
+  ]
+}

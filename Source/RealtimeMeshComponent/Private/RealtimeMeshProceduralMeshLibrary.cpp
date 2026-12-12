@@ -20,7 +20,6 @@ void URealtimeMeshProceduralMeshLibrary::CreateGridMeshTriangles(int32 NumX, int
 
 	if (NumX >= 2 && NumY >= 2)
 	{
-		// Build Quads
 		for (int XIdx = 0; XIdx < NumX - 1; XIdx++)
 		{
 			for (int YIdx = 0; YIdx < NumY - 1; YIdx++)
@@ -127,7 +126,6 @@ void URealtimeMeshProceduralMeshLibrary::CreateGridMeshSplit(int32 NumX, int32 N
 
 void URealtimeMeshProceduralMeshLibrary::GenerateBoxMesh(FVector BoxRadius, TArray<FVector>& Vertices, TArray<int32>& Triangles, TArray<FVector>& Normals, TArray<FVector2D>& UVs, TArray<FRealtimeMeshProceduralTangent>& Tangents)
 {
-	// Generate verts
 	FVector BoxVerts[8];
 	BoxVerts[0] = FVector(-BoxRadius.X, BoxRadius.Y, BoxRadius.Z);
 	BoxVerts[1] = FVector(BoxRadius.X, BoxRadius.Y, BoxRadius.Z);
@@ -139,7 +137,6 @@ void URealtimeMeshProceduralMeshLibrary::GenerateBoxMesh(FVector BoxRadius, TArr
 	BoxVerts[6] = FVector(BoxRadius.X, -BoxRadius.Y, -BoxRadius.Z);
 	BoxVerts[7] = FVector(-BoxRadius.X, -BoxRadius.Y, -BoxRadius.Z);
 
-	// Generate triangles (from quads)
 	Triangles.Reset();
 
 	const int32 NumVerts = 24; // 6 faces x 4 verts per face
@@ -201,7 +198,6 @@ void URealtimeMeshProceduralMeshLibrary::GenerateBoxMesh(FVector BoxRadius, TArr
 	Normals[20] = Normals[21] = Normals[22] = Normals[23] = FVector(0, 0, -1);
 	Tangents[20] = Tangents[21] = Tangents[22] = Tangents[23] = FRealtimeMeshProceduralTangent(0.f, 1.f, 0.f);
 
-	// UVs
 	UVs.Reset();
 	UVs.AddUninitialized(NumVerts);
 
@@ -226,7 +222,7 @@ void URealtimeMeshProceduralMeshLibrary::CalculateTangentsForMesh(const TArray<F
 		return;
 	}
 
-	// RealtimeMeshAlgo works in single precision; convert positions up front.
+	// RealtimeMeshAlgo works in single precision.
 	TArray<FVector3f> Verts3f;
 	Verts3f.Reserve(NumVerts);
 	for (const FVector& Vert : Vertices)
@@ -234,8 +230,7 @@ void URealtimeMeshProceduralMeshLibrary::CalculateTangentsForMesh(const TArray<F
 		Verts3f.Add(FVector3f(Vert));
 	}
 
-	// UVs are optional — only drive the tangent basis with them when they line up
-	// with the vertices, otherwise fall back to the edge-based path (null getter).
+	// Only use UVs when they line up with the vertices; a null getter falls back to edge-based tangents.
 	TFunction<FVector2f(int32)> UVGetter;
 	if (UVs.Num() == NumVerts)
 	{
@@ -268,8 +263,7 @@ void URealtimeMeshProceduralMeshLibrary::GetSectionFromProceduralMesh(URealtimeM
 		return;
 	}
 
-	// Full read-back lives on the mesh; here we keep only UV0 and drop colors for
-	// PMC signature parity.
+	// PMC signature parity: keep only UV0 and drop colors.
 	TArray<FVector2D> UV1, UV2, UV3;
 	TArray<FColor> VertexColors;
 	InProcMesh->GetMeshSection(SectionIndex, Vertices, Triangles, Normals, UVs, UV1, UV2, UV3, VertexColors, Tangents);

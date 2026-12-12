@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
+// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #pragma once
 
@@ -10,14 +10,12 @@
 
 namespace RealtimeMesh
 {
-	// A single fast in-place stream update: overwrite an existing stream's GPU contents
-	// over [ElementOffset, ElementOffset + NumElements) without reallocating. UpdateData
-	// carries the full new stream bytes (and can lazily create an RHI buffer if the render
-	// thread has to fall back to a reallocating update).
+	// Overwrite [ElementOffset, ElementOffset + NumElements) of an existing stream without reallocating.
+	// UpdateData holds the full stream so the render thread can fall back to a reallocating update.
 	struct FRealtimeMeshInPlaceStreamUpdate
 	{
 		FRealtimeMeshBufferSetKey BufferSetKey;
-		FRealtimeMeshSectionGroupStreamUpdateDataRef UpdateData;
+		FRealtimeMeshBufferSetStreamUpdateDataRef UpdateData;
 		int32 ElementOffset = 0;
 		int32 NumElements = 0;
 	};
@@ -26,26 +24,24 @@ namespace RealtimeMesh
 	enum class ERealtimeMeshInPlaceApplyResult : uint8
 	{
 		NoProxy,            // no published proxy to update
-		AppliedInPlace,     // mutated the current published version in place; no new version
-		FellBackPublished,  // a snapshot shared a target node (or it changed shape); cloned + reallocated + published
+		AppliedInPlace,     // mutated the current published version; no new version
+		FellBackPublished,  // target was shared or changed shape; cloned, reallocated and published
 	};
 
 	struct FRealtimeMeshCommandBatchIntermediateFuture : public TSharedFromThis<FRealtimeMeshCommandBatchIntermediateFuture>
 	{
-		// Held by value (not a separate MakeShared) — the shared struct itself owns it, so
-		// one allocation covers the whole completion object. The returned TFuture keeps the
-		// promise's shared state alive independently of this object.
 		TPromise<ERealtimeMeshProxyUpdateStatus> FinalPromise;
 
 		FRealtimeMeshCommandBatchIntermediateFuture() = default;
 
-		// Sole completion path: fulfils FinalPromise on the game thread with the
-		// render-thread result. (The former second, game-thread handshake half never
-		// actually fulfilled the promise — this method already did so unconditionally —
-		// so it was dropped along with its extra per-commit game-thread task.)
+		// Fulfils FinalPromise on the game thread with the render-thread result.
 		void FinalizeRenderThread(ERealtimeMeshProxyUpdateStatus Status);
 	};
 
+	/**
+	 * Collects render-thread changes for one Commit. The bInRequiresProxyRecreate parameter of the Add*Task
+	 * functions is ignored: whether scene proxies are recreated doesn't depend on it.
+	 */
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshProxyUpdateBuilder
 	{
 	public:
@@ -54,6 +50,7 @@ namespace RealtimeMesh
 		TArray<TaskFunctionType> Tasks;
 		TArray<FRealtimeMeshInPlaceStreamUpdate> InPlaceUpdates;
 		TOptional<bool> bNewHasNaniteData;
+		// Not read; kept so the layout doesn't change.
 		uint32 bRequiresProxyRecreate : 1;
 		uint32 bIsIgnoringCommands : 1;
 	public:
@@ -68,8 +65,10 @@ namespace RealtimeMesh
 
 		TFuture<ERealtimeMeshProxyUpdateStatus> Commit(const TSharedRef<const FRealtimeMesh>& Mesh);
 
-		void MarkForProxyRecreate() { bRequiresProxyRecreate = true; }
-		void ClearProxyRecreate() { bRequiresProxyRecreate = false; }
+		UE_DEPRECATED(5.8, "Has no effect.")
+		void MarkForProxyRecreate() { }
+		UE_DEPRECATED(5.8, "Has no effect.")
+		void ClearProxyRecreate() { }
 
 		void SetHasNaniteData(bool bHasNaniteData) { bNewHasNaniteData = bHasNaniteData; }
 
@@ -108,7 +107,7 @@ namespace RealtimeMesh
 			}, bInRequiresProxyRecreate);
 		}
 
-		// Back-compat shims forwarding to the BufferSet-named API.
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
 		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRHICommandListBase&, FRealtimeMeshBufferSetProxy&)>&& Function,
 		                         bool bInRequiresProxyRecreate = true)
 		{
@@ -116,15 +115,14 @@ namespace RealtimeMesh
 		}
 
 		template <typename BufferSetProxyType>
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
 		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRHICommandListBase&, BufferSetProxyType&)>&& Function,
 		                         bool bInRequiresProxyRecreate = true)
 		{
 			AddBufferSetTask<BufferSetProxyType>(BufferSetKey, MoveTemp(Function), bInRequiresProxyRecreate);
 		}
 
-		// Sugar: ship a caller-built FRealtimeMeshGPUStream into the named buffer set
-		// without writing the lambda by hand. Wraps an AddBufferSetTask that calls
-		// FRealtimeMeshBufferSetProxy::RegisterGPUStream on the render thread.
+		// Convenience wrapper: RegisterGPUStream on the render thread.
 		void AddGPUStreamRegistration(const FRealtimeMeshBufferSetKey& BufferSetKey, const TSharedRef<FRealtimeMeshGPUStream>& InStream, bool bInRequiresProxyRecreate = true)
 		{
 			AddBufferSetTask(BufferSetKey, [InStream](FRHICommandListBase& RHICmdList, FRealtimeMeshBufferSetProxy& BufferSet)
@@ -133,12 +131,9 @@ namespace RealtimeMesh
 			}, bInRequiresProxyRecreate);
 		}
 
-		// Queue a fast in-place stream update (see FRealtimeMeshInPlaceStreamUpdate). When a
-		// committed batch consists solely of in-place updates and requires no proxy
-		// recreate, Commit takes the fast render-thread path: mutate the current published
-		// version in place, with no clone and no new version. Otherwise these are folded in
-		// as ordinary reallocating stream updates so nothing is lost.
-		void AddInPlaceStreamUpdate(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshSectionGroupStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements)
+		// If the batch holds only in-place updates, Commit mutates the published version directly (no clone,
+		// no new version) when it can; otherwise these become ordinary reallocating updates.
+		void AddInPlaceStreamUpdate(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshBufferSetStreamUpdateDataRef& UpdateData, int32 ElementOffset, int32 NumElements)
 		{
 			InPlaceUpdates.Add(FRealtimeMeshInPlaceStreamUpdate{ BufferSetKey, UpdateData, ElementOffset, NumElements });
 		}

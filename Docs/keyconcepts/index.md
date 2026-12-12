@@ -3,9 +3,7 @@ title: Key Concepts
 description: The data structures behind the RealtimeMeshComponent, and how you use them to build a mesh.
 ---
 
-There are a handful of building blocks that everything else in RMC sits on top of. They are small, they fit together, and they turn up everywhere. Once these click, the rest of the API mostly explains itself.
-
-Start with how a mesh is put together, then work down through the pieces you use to build one.
+A handful of small building blocks underpin everything else in RMC. Start with how a mesh is put together, then work through the pieces you use to build one.
 
 ## Mesh structure
 
@@ -30,3 +28,7 @@ A stream set is a bag of streams, and it is how you pass mesh data around. When 
 ## Local mesh builder
 
 `TRealtimeMeshBuilderLocal` wires all of the above together for the common case, giving you a simple `AddVertex` and `AddTriangle` interface. This is what most code should use. [Learn about the local mesh builder](./mesh-local-builder/)
+
+## Glossary
+
+Short definitions of the words RMC uses, including Simple and Dynamic, which each mean more than one thing. [Read the glossary](./glossary/)

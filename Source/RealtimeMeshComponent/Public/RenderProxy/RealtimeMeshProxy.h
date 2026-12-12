@@ -27,82 +27,60 @@ namespace RealtimeMesh
 
 
 	/**
-	 * Immutable-after-publish, COW'd snapshot of the render-thread mesh state.
+	 * One immutable-after-publish version of the mesh's render-thread state.
 	 *
-	 * Each FRealtimeMeshProxy instance IS a single version of the mesh's render
-	 * state. Scene proxies (FRealtimeMeshComponentSceneProxy, Nanite scene proxy,
-	 * etc.) capture a TSharedRef<const FRealtimeMeshProxy> at construction and
-	 * hold it for their entire lifetime — they never observe in-progress changes.
-	 *
-	 * Updates produce a NEW version: an RT command takes the latest version,
-	 * clones it (shallow LOD-array copy; TCowPtr lazy-clones children only along
-	 * the touched path), applies the batch of tasks to the clone, finalizes it
-	 * (UpdatedCachedState), and atomically publishes it as the new latest via
-	 * FRealtimeMesh::PublishProxy_RenderThread. Old versions stay alive as long
-	 * as any scene proxy still references them and die naturally afterward.
-	 *
-	 * Reads through TSharedRef<const FRealtimeMeshProxy> hit the proxy's fields
-	 * directly — there is no snapshot indirection. const-correctness is what
-	 * enforces "scene proxies can only read, not mutate."
+	 * Scene proxies hold a TSharedRef<const FRealtimeMeshProxy> and never see in-progress changes. Updates
+	 * clone the latest version (TCowPtr copies children only along the touched path), apply a batch to the
+	 * clone, run UpdateCachedState, and publish it (FRealtimeMesh::ApplyAndPublish_RenderThread). Each scene
+	 * proxy then switches to the published version (FRealtimeMeshComponentSceneProxy::OfferVersion_RenderThread),
+	 * or is recreated when it can't. Old versions live as long as something references them. const is what keeps
+	 * scene proxies read-only.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshProxy : public TSharedFromThis<FRealtimeMeshProxy>
 	{
 	protected:
 		const FRealtimeMeshContextRef Context;
 
-		// LODs is TCowPtr<...> so subsequent versions can share unchanged subtrees
-		// with this one — see TCowPtr / FRealtimeMeshLODProxy::Clone. Mutating any
-		// LOD beyond a refcount-1 slot triggers a per-node deep copy, leaving this
-		// version's view untouched.
+		// Shared with later versions until written; writing a shared slot copies that node only.
 		TFixedLODArray<TCowPtr<FRealtimeMeshLODProxy>> LODs;
 
 		FRealtimeMeshDrawMask DrawMask;
 		FRealtimeMeshLODMask ActiveLODMask;
+		// Only for the deprecated GetScreenPercentageNextLODMask.
 		FRealtimeMeshLODMask ScreenPercentageNextLODMask;
 		FRealtimeMeshLODMask ActiveStaticLODMask;
 		FRealtimeMeshLODMask ActiveDynamicLODMask;
 
-		// Flat lists of active LOD indices for fast iteration. Computed by
-		// UpdatedCachedState; read directly by scene proxies — no mask walking
-		// required at draw time.
+		// Flat active-LOD lists built by UpdateCachedState so draw code doesn't walk masks.
 		TArray<int32, TInlineAllocator<REALTIME_MESH_MAX_LODS>> ActiveLODIndices;
 		TArray<int32, TInlineAllocator<REALTIME_MESH_MAX_LODS>> ActiveStaticLODIndices;
 		TArray<int32, TInlineAllocator<REALTIME_MESH_MAX_LODS>> ActiveDynamicLODIndices;
 
-		// PROXY-F21: per-LOD screen-size ranges, precomputed by UpdatedCachedState.
-		// Ranges are immutable after publish, so the per-frame helper reads this flat
-		// array by index instead of pinning shared ptrs and rescanning the mask.
-		// Indexed by LOD index; slots for LODs without a valid range are default.
+		// Per-LOD screen-size ranges built by UpdateCachedState, indexed by LOD; default for LODs with no range.
 		TArray<TRange<float>, TInlineAllocator<REALTIME_MESH_MAX_LODS>> ScreenSizeRanges;
 
-		// Auxiliary render data. Held by TSharedPtr so versions can share the
-		// unchanged data and old scene proxies keep pinning what they saw at
-		// construction even after a newer version replaces it.
+		// Shared between versions; old scene proxies keep pinning the data they were built with.
 		TSharedPtr<const FDistanceFieldVolumeData> DistanceField;
 		TSharedPtr<const FCardRepresentationData> CardRepresentation;
 		TSharedPtr<FRealtimeMeshNaniteResources> NaniteResources;
 
-		// Draft-only scratch: which LODs were touched while this proxy was being
-		// built as a draft. Cleared by Clone() and by UpdatedCachedState. Not
-		// meaningful after publish — readers should never look at it.
+		// Draft-only: LODs touched during the current batch. Cleared by Clone and UpdateCachedState.
 		TSet<int32> TouchedLODIndices;
 
-		/* Tracks whether we have nanite data set/pending, so that the GT side can know what type of render proxy to use.
-		 * PROXY-F17: written on the game thread (SetHasNaniteData_GT) on the published proxy while the render thread
-		 * may concurrently read it (Clone / HasNaniteResources_GT), so it's std::atomic to avoid a formal data race.
-		 * Relaxed ordering is sufficient — this flag gates only which scene-proxy type the component picks and
-		 * carries no happens-before dependency on other proxy state. */
+		// 0 for the empty version a render proxy starts with; every Clone (so every publish) adds one.
+		uint32 VersionNumber = 0;
+
+		/* Whether this version carries Nanite resources, so the game thread can pick the scene proxy type.
+		 * Written while the version is a draft and read from the game thread once published, hence atomic.
+		 * Relaxed is enough: publishing happens under the mesh's proxy lock. */
 		std::atomic<bool> bHasNaniteData = false;
 
 #if UE_ENABLE_DEBUG_DRAWING
-		/** Whether the collision data has been set up for rendering */
+		// Not drawn: the scene proxy copies the collision view's shapes from the component's body setup.
 		bool bHasCollisionData = false;
 
-		/** Collision trace flags */
 		ECollisionTraceFlag CollisionTraceFlag;
-		/** Collision Response of this component */
 		FCollisionResponseContainer CollisionResponse;
-		/** Cached AggGeom holding the collision shapes to render */
 		FKAggregateGeom CachedAggGeom;
 #endif
 
@@ -112,14 +90,22 @@ namespace RealtimeMesh
 
 		const FRealtimeMeshContextRef& GetContext() const { return Context; }
 
+		/** This version's place in its render proxy's publish order: 0 for the initial empty version, then one more per publish. */
+		uint32 GetVersionNumber() const { return VersionNumber; }
+
+		/** Whether this is the empty version a render proxy starts with, before anything has been published. Nothing draws it. */
+		bool IsInitialVersion() const { return VersionNumber == 0; }
+
+		UE_DEPRECATED(5.8, "Unused, and wrong for scenes below the maximum feature level: use the scene's feature level.")
 		ERHIFeatureLevel::Type GetRHIFeatureLevel() const;
 
-		// ===== Read accessors (const — usable through TSharedRef<const FRealtimeMeshProxy>) =====
+		// Read accessors: usable through TSharedRef<const FRealtimeMeshProxy>.
 
 		const FRealtimeMeshDrawMask& GetDrawMask() const { return DrawMask; }
 		const FRealtimeMeshLODMask& GetActiveLODMask() const { return ActiveLODMask; }
 		const FRealtimeMeshLODMask& GetActiveStaticLODMask() const { return ActiveStaticLODMask; }
 		const FRealtimeMeshLODMask& GetActiveDynamicLODMask() const { return ActiveDynamicLODMask; }
+		UE_DEPRECATED(5.8, "Unused: it is GetActiveLODMask reversed. Use GetActiveLODMask or GetActiveLODIndices.")
 		const FRealtimeMeshLODMask& GetScreenPercentageNextLODMask() const { return ScreenPercentageNextLODMask; }
 
 		int32 GetFirstLODIndex() const { return ActiveLODMask.Find(true); }
@@ -130,12 +116,22 @@ namespace RealtimeMesh
 		TArrayView<const int32> GetActiveStaticLODIndices() const { return ActiveStaticLODIndices; }
 		TArrayView<const int32> GetActiveDynamicLODIndices() const { return ActiveDynamicLODIndices; }
 
-		// Returns a const-pointing TSharedPtr so callers cannot accidentally
-		// mutate this version via this path.
 		FRealtimeMeshLODProxyConstPtr GetLOD(FRealtimeMeshLODKey LODKey) const;
 		const TFixedLODArray<TCowPtr<FRealtimeMeshLODProxy>>& GetLODs() const { return LODs; }
 
+		/** The screen sizes a LOD draws at: from the next active LOD's screen size up to its own (unbounded for the first active LOD). */
 		TRange<float> GetScreenSizeRangeForLOD(const FRealtimeMeshLODKey& LODKey) const;
+
+		/** A LOD's configured screen size: the largest it draws at. 0 for a LOD that doesn't exist. */
+		float GetLODScreenSize(const FRealtimeMeshLODKey& LODKey) const;
+
+		/**
+		 * The LOD that draws bounds whose screen radius, squared and with the view's LOD scale applied, is
+		 * ScreenRadiusSquared: the last active LOD whose screen size is larger than the bounds, else the first active
+		 * LOD (it has no lower limit), as the static draw path picks among its batches. Only LODs at or after MinLOD,
+		 * unless none of those is active. INDEX_NONE when no LOD draws.
+		 */
+		int32 GetLODForScreenRadiusSquared(float ScreenRadiusSquared, int32 MinLOD = 0) const;
 
 		bool HasDistanceFieldData() const { return DistanceField.IsValid(); }
 		const FDistanceFieldVolumeData* GetDistanceFieldData() const { return DistanceField.Get(); }
@@ -143,50 +139,41 @@ namespace RealtimeMesh
 		bool HasCardRepresentation() const { return CardRepresentation.IsValid(); }
 		const FCardRepresentationData* GetCardRepresentation() const { return CardRepresentation.Get(); }
 
+		// _GT names the flag the game thread reads (bHasNaniteData), _RT the resources the render thread draws. Both
+		// are read on the render thread too, and the flag is set there by the Nanite resource setters.
 		bool HasNaniteResources_GT() const { return bHasNaniteData.load(std::memory_order_relaxed); }
 		bool HasNaniteResources_RT() const { return NaniteResources.IsValid(); }
 		TSharedPtr<FRealtimeMeshNaniteResources> GetNaniteResources() const { return NaniteResources; }
 
-		// ===== Mutation API (non-const — called only on a draft that has not yet been published) =====
+		// Mutators: only call on a draft that has not been published yet.
 
+		// Set by the Nanite resource setters below; only needed to override them on a draft.
 		void SetHasNaniteData_GT(bool bNewValue) { bHasNaniteData.store(bNewValue, std::memory_order_relaxed); }
 		void SetNaniteResources_RT(FRealtimeMeshNaniteResourcesPtr&& InNaniteResources);
-		// Nanite resource-sharing: assign an already-shared, already-initialized instance (refcount bump).
-		// The custom deleter is installed game-thread-side when the shared instance is created, so this path
-		// installs no deleter — every proxy version simply pins the same live registration.
+		// Shares an already-initialized instance; its deleter was installed when the shared instance was created.
 		void SetNaniteResources_RT(const TSharedPtr<FRealtimeMeshNaniteResources>& InNaniteResources);
 		void ClearNaniteResources_RT();
 
 		void SetDistanceField(FRealtimeMeshDistanceField&& InDistanceField);
-		// API-L8: overload taking a shared immutable snapshot so proxy recreates avoid a
-		// game-thread deep copy of the DF payload. Derives the rendering data by copy
-		// (CreateRenderingData) since the snapshot must not be mutated.
+		// Shared-snapshot overload: avoids a game-thread deep copy on proxy recreate. The snapshot is not mutated.
 		void SetDistanceField(const TSharedRef<const FRealtimeMeshDistanceField>& InDistanceField);
 		void ClearDistanceFieldData() { DistanceField.Reset(); }
 
 		void SetCardRepresentation(FRealtimeMeshCardRepresentation&& InCardRepresentation);
-		// API-L8: shared-snapshot overload; see SetDistanceField above.
+		// Shared-snapshot overload; see SetDistanceField above.
 		void SetCardRepresentation(const TSharedRef<const FRealtimeMeshCardRepresentation>& InCardRepresentation);
 		void ClearCardRepresentation() { CardRepresentation.Reset(); }
 
 		/**
-		 * Look up an LOD as a *mutable* reference. The slot's TCowPtr is COW'd if
-		 * it's still shared with an older published version (refcount > 1) so the
-		 * returned LOD is private to this draft. Marks the LOD as touched so the
-		 * subsequent UpdatedCachedState pass refreshes its cached state.
-		 *
-		 * Called only by the proxy update builder while applying a batch of tasks
-		 * to a draft. The returned pointer is non-owning — workspace storage owns
-		 * lifetime.
+		 * Mutable LOD for the draft: copies the slot if still shared with a published version and marks
+		 * it touched for UpdateCachedState. Non-owning pointer; draft-building only.
 		 */
 		FRealtimeMeshLODProxy* FindWorkspaceLOD(FRealtimeMeshLODKey LODKey);
 
 		/**
-		 * In-place fast-update entry (render thread only). Resolves the buffer set for the
-		 * given key only when BOTH its LOD node and the buffer set node are uniquely owned
-		 * (no published snapshot shares them), so its GPU buffers can be safely overwritten
-		 * in place without cloning or publishing. Returns nullptr otherwise, signalling the
-		 * caller to fall back to the clone+publish path.
+		 * Render thread only. Returns the buffer set only if both it and its LOD are uniquely owned; nullptr
+		 * means use clone+publish. Its GPU buffers can be overwritten in place only where CanUpdateStreamInPlace
+		 * also finds the buffer held by nothing else (a copied buffer set shares them with older versions).
 		 */
 		FRealtimeMeshBufferSetProxy* FindUniqueBufferSetForInPlace(const FRealtimeMeshBufferSetKey& BufferSetKey);
 
@@ -194,35 +181,20 @@ namespace RealtimeMesh
 		void RemoveLOD(const FRealtimeMeshLODKey& LODKey);
 
 #if UE_ENABLE_DEBUG_DRAWING
+		UE_DEPRECATED(5.8, "Nothing draws this data: the scene proxy takes the collision view's shapes from the component's body setup.")
 		void SetCollisionRenderData(const FKAggregateGeom& InAggGeom, ECollisionTraceFlag InCollisionTraceFlag, const FCollisionResponseContainer& InCollisionResponse);
 #endif
 
 		/**
-		 * Refresh aggregate state (DrawMask, ActiveLOD masks, flat active-LOD
-		 * lists) from the per-LOD cached state. Called once at the end of each
-		 * batch, after all touched LODs have run their own UpdateCachedState. Only
-		 * touched LODs are walked for the per-LOD pass; the aggregate pass reads
-		 * every LOD's now-current draw mask.
+		 * Called once at the end of each batch: updates touched LODs, then rebuilds the aggregate masks
+		 * and active-LOD lists from every LOD.
 		 */
-		void UpdatedCachedState(FRHICommandListBase& RHICmdList);
+		void UpdateCachedState(FRHICommandListBase& RHICmdList);
+		UE_DEPRECATED(5.8, "Renamed to UpdateCachedState.")
+		void UpdatedCachedState(FRHICommandListBase& RHICmdList) { UpdateCachedState(RHICmdList); }
 		void Reset();
 
-		/**
-		 * Shallow clone for COW. Produces a fresh FRealtimeMeshProxy that
-		 * initially shares every LOD TCowPtr with this one. The returned proxy
-		 * starts with empty TouchedLODIndices so the next batch's applied tasks
-		 * track their own touched paths.
-		 *
-		 * Used by FRealtimeMesh::ApplyAndPublish_RenderThread to build a draft
-		 * from the current published version.
-		 */
+		/** Shallow copy sharing every LOD with this version, with no touched LODs. Used to start a draft. */
 		TSharedRef<FRealtimeMeshProxy> Clone() const;
-
-	private:
-		// PROXY-F21: computes the screen-size range for a single LOD from the current
-		// LOD screen sizes and ScreenPercentageNextLODMask. Called by UpdatedCachedState
-		// to populate the cached ScreenSizeRanges array; the per-frame accessor
-		// GetScreenSizeRangeForLOD then just indexes that array.
-		TRange<float> ComputeScreenSizeRangeForLOD(int32 LODIndex) const;
 	};
 }

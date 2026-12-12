@@ -5,7 +5,7 @@ description: A container for one or more streams. This is how you pass mesh data
 
 A stream set (`FRealtimeMeshStreamSet`) is a collection of [streams](../streams/), stored as a map from [stream key](../streams/) to stream.
 
-This is the currency of the whole plugin. When you hand geometry to a `URealtimeMeshSimple`, you hand it a stream set. When a loader or converter produces geometry, it produces a stream set. It can hold whatever combination of streams you need.
+It is how mesh data moves around the plugin: you hand a `URealtimeMeshSimple` a stream set, and loaders and converters produce one.
 
 ## Creating a basic stream set
 
@@ -36,7 +36,7 @@ To keep several streams the same length, put a [stream linkage](../stream-linkag
 
 ## Copying and moving
 
-Stream sets deliberately cannot be copied with `=`. Copying one duplicates every byte of mesh data, which can be very expensive, so RMC makes you ask for it explicitly:
+Stream sets cannot be copied with `=`, because a copy duplicates all the mesh data. Ask for one explicitly:
 
 ```cpp
 // Explicit copy constructor. Implicit copy and copy-assignment are disabled on purpose.
@@ -50,4 +50,4 @@ Moving is much cheaper. It hands over ownership of the internal data rather than
 FRealtimeMeshStreamSet StreamSet3 = MoveTemp(StreamSet);
 ```
 
-Most functions that take a stream set, `CreateBufferSet` among them, either copy it or take ownership of it. So once you have finished building one, the usual move is to `MoveTemp` it in and let RMC keep it.
+Functions that take a stream set, such as `CreateBufferSet`, either copy it or take ownership of it. When you are finished building one, `MoveTemp` it in.

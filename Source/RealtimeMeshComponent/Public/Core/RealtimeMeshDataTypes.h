@@ -12,13 +12,13 @@ struct FRealtimeMeshPolygonGroupRange
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh|Stream")
 	int32 StartIndex;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh|Stream")
 	int32 Count;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh|Stream")
 	int32 PolygonGroupIndex;
 
 	FRealtimeMeshPolygonGroupRange()
@@ -42,16 +42,18 @@ struct FRealtimeMeshPolygonGroupRange
 namespace RealtimeMesh
 {	
 	template <typename T>
-	struct TBoundedArraySize
+	struct UE_DEPRECATED(5.8, "Unused by RMC; use UE_ARRAY_COUNT or std::extent_v.") TBoundedArraySize
 	{
 		enum { Value = 0 };
 	};
 
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
 	template <typename T, uint32 N>
 	struct TBoundedArraySize<T[N]>
 	{
 		enum { Value = N };
 	};
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	namespace Internal
 	{
@@ -86,12 +88,8 @@ namespace RealtimeMesh
 			return Input.ToFVector4f();
 		}
 
-		// Drop-in replacement for GetBasisDeterminantSign(Tangent, Binormal, Normal) that computes the
-		// tangent-basis determinant sign directly instead of constructing a full FMatrix and calling
-		// RotDeterminant. It reproduces RotDeterminant's exact double-precision evaluation order for the
-		// basis matrix { row0 = Tangent, row1 = Binormal, row2 = Normal }, so the resulting sign — and
-		// therefore the packed tangent W bit — is bit-identical to GetBasisDeterminantSign for every input,
-		// including degenerate/zero frames (a zero determinant yields +1.0f, matching the < 0 test).
+		// Faster GetBasisDeterminantSign (no FMatrix). Keeps RotDeterminant's double-precision evaluation
+		// order so the sign, and thus the packed tangent W, is bit-identical for every input (zero yields +1).
 		inline float RealtimeMeshBasisDeterminantSign(const FVector& Tangent, const FVector& Binormal, const FVector& Normal)
 		{
 			const double Det =
@@ -137,32 +135,17 @@ namespace RealtimeMesh
 		{
 		}
 
-		template<typename InputTangentType>
+		// From another precision, through float. The same precision copies the bits (implicit copy constructor).
+		template<typename InputTangentType, typename = std::enable_if_t<!std::is_same_v<InputTangentType, TangentType>>>
 		TRealtimeMeshTangents(const TRealtimeMeshTangents<InputTangentType>& Other)
-			: Tangent(Other.Tangent), Normal(Other.Normal)
-		{
-		}
-		
-		TRealtimeMeshTangents(const TRealtimeMeshTangents<FVector4f>& Other)
-			: Tangent(Other.Tangent), Normal(Other.Normal)
-		{
-		}
-		
-		TRealtimeMeshTangents(const TRealtimeMeshTangents<FPackedNormal>& Other)
-			: Tangent(Other.Tangent.ToFVector4f()), Normal(Other.Normal.ToFVector4f())
-		{
-		}
-		
-		TRealtimeMeshTangents(const TRealtimeMeshTangents<FPackedRGBA16N>& Other)
-			: Tangent(Other.Tangent.ToFVector4f()), Normal(Other.Normal.ToFVector4f())
+			: Tangent(Internal::GetTangentAsVector(Other.Tangent)), Normal(Internal::GetTangentAsVector(Other.Normal))
 		{
 		}
 
 		FVector3f GetNormal() const { return Internal::GetTangentAsVector(Normal); }
 		FVector3f GetTangent() const { return Internal::GetTangentAsVector(Tangent); }
 
-		// Decode through GetTangentAsVector so this compiles for every tangent representation
-		// (FPackedNormal has no direct .W member) — matches GetBinormal()'s TangentZ.W usage.
+		// Decoded via GetTangentAsVector because FPackedNormal has no direct .W member.
 		bool IsBinormalFlipped() const { return Internal::GetTangentAsVector(Normal).W < 0.0f; }
 
 		void SetFlipBinormal(bool bShouldFlipBinormal)
@@ -432,8 +415,7 @@ namespace RealtimeMesh
 	template <typename IndexType>
 	FORCEINLINE uint32 GetTypeHash(const TIndex3<IndexType>& Index)
 	{
-		// Hash the raw bytes of the index triple.
-		// Note: this assumes there's no padding that could contain uncompared data.
+		// Assumes TIndex3 has no padding bytes.
 		return FCrc::MemCrc32(&Index, sizeof(TIndex3<IndexType>));
 	}
 
@@ -459,14 +441,13 @@ namespace RealtimeMesh
 		Float,
 		Double,
 
-		// Customized version of Int8 meant to signify a normalized float packed into a int8
+		// Normalized float packed into an int8.
 		Int8Float,
-		// Specific type for a tightly packed element
+		// Packed 10:10:10:2 element.
 		RGB10A2,
 	};
 
-	// Intentionally an unscoped enum, unlike the scoped enums used elsewhere. The IET_*
-	// constants are public API used widely by callers; scoping it would break that surface.
+	// Intentionally unscoped: the IET_* constants are widely used public API.
 	enum EIndexElementType
 	{
 		IET_None,
@@ -513,7 +494,7 @@ namespace RealtimeMesh
 
 		FString ToString() const
 		{
-			return FString::Printf(TEXT("Type=%d NumDatums=%d"), Type, NumDatums);
+			return FString::Printf(TEXT("Type=%d NumDatums=%d"), static_cast<int32>(Type), NumDatums);
 		}
 
 		friend FORCEINLINE uint32 GetTypeHash(const FRealtimeMeshElementType& Element)
@@ -521,11 +502,17 @@ namespace RealtimeMesh
 			return ::HashCombine(::GetTypeHash(Element.Type), ::GetTypeHash(Element.NumDatums));
 		}
 
-		friend FArchive& operator<<(FArchive& Ar, FRealtimeMeshElementType& ElementType);
+		friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshElementType& ElementType);
 		
 		REALTIMEMESHCOMPONENT_API static const FRealtimeMeshElementType Invalid;
 	};
 
+	/**
+	 * The layout of one row of a stream: NumElements elements of ElementType (for example two FPackedNormal for
+	 * tangents). Vocabulary: a stream holds rows (one per vertex, or one per triangle for index streams); a row
+	 * holds elements; an element holds datums. Some older names say "element" or "vertex" for a row, such as the
+	 * ElementRange parameters of the stream update functions and GetDataRawAtVertex.
+	 */
 	struct FRealtimeMeshBufferLayout
 	{
 	private:
@@ -561,7 +548,7 @@ namespace RealtimeMesh
 			return ::HashCombine(GetTypeHash(DataType.ElementType), ::GetTypeHash(DataType.NumElements));
 		}
 
-		friend FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferLayout& Layout);
+		friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshBufferLayout& Layout);
 
 		REALTIMEMESHCOMPONENT_API static const FRealtimeMeshBufferLayout Invalid;
 	};
@@ -570,8 +557,7 @@ namespace RealtimeMesh
 	struct FRealtimeMeshBufferMemoryLayout
 	{
 	private:
-		// Row stride = ElementStride * NumElements. Must be wider than uint8 because
-		// large layouts (e.g. FVector4d x 8 = 256 bytes) overflow a uint8 to 0.
+		// ElementStride * NumElements. uint16: large layouts (e.g. FVector4d x 8 = 256 bytes) overflow uint8.
 		const uint16 Stride;
 		const uint8 ElementStride;
 		const uint8 Alignment;
@@ -673,7 +659,6 @@ namespace RealtimeMesh
 
 	
 
-	// BufferTypeTraits specialization for simple element types 
 	template <typename BufferType>
 	struct FRealtimeMeshBufferTypeTraits<BufferType, typename TEnableIf<FRealtimeMeshElementTypeTraits<BufferType>::IsValid, void>::Type>
 	{
@@ -682,7 +667,6 @@ namespace RealtimeMesh
 		static constexpr bool IsValid = true;
 	};
 
-	// BufferTypeTraits specialization for FRealtimeMeshTangents
 	template <typename TangentType>
 	struct FRealtimeMeshBufferTypeTraits<TRealtimeMeshTangents<TangentType>>
 	{
@@ -691,7 +675,6 @@ namespace RealtimeMesh
 		static constexpr bool IsValid = true;
 	};
 
-	// BufferTypeTraits specialization for FRealtimeMeshTexCoords
 	template <typename ChannelType, int32 ChannelCount>
 	struct FRealtimeMeshBufferTypeTraits<TRealtimeMeshTexCoords<ChannelType, ChannelCount>>
 	{
@@ -700,7 +683,6 @@ namespace RealtimeMesh
 		static constexpr bool IsValid = true;
 	};
 
-	// BufferTypeTraits specialization for bounded arrays
 	template <typename ChannelType, int32 ChannelCount>
 	struct FRealtimeMeshBufferTypeTraits<ChannelType[ChannelCount]>
 	{
@@ -709,7 +691,6 @@ namespace RealtimeMesh
 		static constexpr bool IsValid = FRealtimeMeshElementTypeTraits<ChannelType>::IsValid;
 	};
 
-	// BufferTypeTraits specialization for TIndex3
 	template <typename IndexType>
 	struct FRealtimeMeshBufferTypeTraits<TIndex3<IndexType>>
 	{
@@ -766,7 +747,9 @@ namespace RealtimeMesh
 	public:
 		static FName GetRealtimeMeshDatumTypeName(ERealtimeMeshDatumType Datum);
 		static int32 GetRealtimeMeshDatumTypeSize(ERealtimeMeshDatumType Datum);
-		static int32 GetRealtimeMeshDatumTypeStride(ERealtimeMeshDatumType Datum);
+		static int32 GetRealtimeMeshDatumTypeAlignment(ERealtimeMeshDatumType Datum);
+		UE_DEPRECATED(5.8, "Renamed to GetRealtimeMeshDatumTypeAlignment: it returns the datum's alignment.")
+		static int32 GetRealtimeMeshDatumTypeStride(ERealtimeMeshDatumType Datum) { return GetRealtimeMeshDatumTypeAlignment(Datum); }
 
 		static int32 GetElementStride(const FRealtimeMeshElementType& ElementType);
 		static int32 GetElementAlignment(const FRealtimeMeshElementType& ElementType);
@@ -830,7 +813,7 @@ namespace RealtimeMesh
 		}; \
 		using TRawVisualizer_##Type##_4 = TRawVisualizer<Type, 4>; \
 
-#define DEFINE_VISUALISER_ROW_SET(Type) \
+#define DEFINE_VISUALIZER_ROW_SET(Type) \
 		template<> struct TRowVisualizer<Type, 2> \
 		{ \
 			Type Elements[2]; \
@@ -873,9 +856,9 @@ namespace RealtimeMesh
 
 #define DEFINE_TYPE_VISUALIZERS(Type) \
 		DEFINE_VISUALIZER_SET(Type) \
-		DEFINE_VISUALISER_ROW_SET(TRawVisualizer_##Type##_2) \
-		DEFINE_VISUALISER_ROW_SET(TRawVisualizer_##Type##_3) \
-		DEFINE_VISUALISER_ROW_SET(TRawVisualizer_##Type##_4)
+		DEFINE_VISUALIZER_ROW_SET(TRawVisualizer_##Type##_2) \
+		DEFINE_VISUALIZER_ROW_SET(TRawVisualizer_##Type##_3) \
+		DEFINE_VISUALIZER_ROW_SET(TRawVisualizer_##Type##_4)
 		
 
 		DEFINE_TYPE_VISUALIZERS(int8);
@@ -891,6 +874,9 @@ namespace RealtimeMesh
 		DEFINE_TYPE_VISUALIZERS(float);
 		DEFINE_TYPE_VISUALIZERS(double);
 
+#undef DEFINE_TYPE_VISUALIZERS
+#undef DEFINE_VISUALIZER_ROW_SET
+#undef DEFINE_VISUALIZER_SET
 
 	}
 #endif

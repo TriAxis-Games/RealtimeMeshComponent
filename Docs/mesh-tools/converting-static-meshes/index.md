@@ -5,9 +5,9 @@ description: Copy geometry between UStaticMesh assets and a RealtimeMesh, in eit
 
 `URealtimeMeshStaticMeshConverter` copies geometry between a `UStaticMesh` asset and RMC. It works in both directions, and at two levels: raw stream sets, or a whole `URealtimeMeshSimple` complete with LODs and materials.
 
-Unlike the other tools in this section, the static mesh converter lives in the **core** `RealtimeMeshComponent` module. That means it is available in both the Core and Pro distributions, with no extra `Build.cs` dependency.
+It lives in the core `RealtimeMeshComponent` module, so it is available in both Core and Pro with no extra `Build.cs` dependency.
 
-The working example is `ARealtimeMeshExample_Simple_StaticMeshConvert` (`Source/RealtimeMeshExamples/.../Simple/`).
+The working example is `ARealtimeMeshExample_Simple_StaticMeshConvert` (`Source/RealtimeMeshProExamples/Private/Simple/`). It ships with the Pro examples; the converter itself needs only Core.
 
 > **Editor versus runtime.** Reading *out of* a static mesh works at runtime, with one caveat covered below. Writing *into* one requires the editor, because Unreal's static mesh build pipeline is editor only. If you call the to-static-mesh functions in a packaged game they log a warning and fail.
 
@@ -45,7 +45,7 @@ if (URealtimeMeshStaticMeshConverter::CopyStreamSetFromStaticMesh(SourceStaticMe
 - **Source data**, the editor's `MeshDescription`. Highest fidelity, but **editor only**. Used automatically in the editor when the asset has valid source models.
 - **Render data**, the cooked LOD buffers. This is what exists **at runtime**. It has been through vertex splitting and optimisation during the build, so it is slightly lower fidelity, and it only works if the asset has **`Allow CPU Access` ticked**. Without that flag the buffers are not readable from the CPU and the copy fails with a warning.
 
-So if you want to convert a static mesh at runtime, tick *Allow CPU Access* on the asset. In the editor it works either way. This one setting is the most common reason runtime conversion "just doesn't work".
+So to convert a static mesh at runtime, tick *Allow CPU Access* on the asset. This is the most common reason runtime conversion fails.
 
 ### Into a whole RealtimeMesh
 
@@ -70,8 +70,6 @@ URealtimeMeshSimple* Mesh =
 ```
 
 `FRealtimeMeshStaticMeshConversionOptions` adds `MinLODIndex` and `MaxLODIndex` (which LODs to copy), plus `bWantsMaterials`, `bWantsDistanceField`, and `bWantsLumenCards`. The distance field and card data are copied from the source asset's render data when it is present.
-
-There is a Nanite copy option in the header, but it is commented out. Nanite conversion is a separate RMC Pro feature and is not part of this converter.
 
 `Outcome` is a Success or Failure execution pin in Blueprint. In C++ it is an out parameter you check against `ERealtimeMeshOutcomePins::Success`.
 
@@ -106,6 +104,10 @@ UStaticMesh* Baked =
         FRealtimeMeshStaticMeshConversionOptions(),
         Outcome);
 ```
+
+### From the Details panel
+
+To bake a mesh without writing any code, select an actor with a Realtime Mesh Component in the editor and press **Create Static Mesh** in the component's Details panel. It asks where to save the new asset, then converts the mesh with `CopyRealtimeMeshToStaticMesh`. The button only works for a `URealtimeMeshSimple`, and if the conversion fails, no asset is left behind.
 
 ## Blueprint nodes at a glance
 

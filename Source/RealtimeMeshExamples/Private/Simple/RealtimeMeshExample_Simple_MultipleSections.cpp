@@ -7,14 +7,14 @@ using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_MultipleSections::ARealtimeMeshExample_Simple_MultipleSections()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_MultipleSections",
-		"URealtimeMeshSimple: one section group with several poly-group sections sharing the buffers, each on its own material slot.");
+		"URealtimeMeshSimple: one buffer set with several poly-group sections sharing the buffers, each on its own material slot.");
 }
 
-void ARealtimeMeshExample_Simple_MultipleSections::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_MultipleSections::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 
 	static constexpr int32 NumTiles = 5;
@@ -55,15 +55,10 @@ void ARealtimeMeshExample_Simple_MultipleSections::OnConstruction(const FTransfo
 		Builder.AddTriangle(BL, TR, BR, Tile);
 	}
 
-	// Creating the group auto-creates one section per poly group (each defaulting to material slot == poly-group index).
-	const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(0, FName("Tiles"));
-	RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-
-	// Make the material-slot mapping explicit (section for poly group i -> material slot i).
-	for (int32 Tile = 0; Tile < NumTiles; ++Tile)
-	{
-		RealtimeMesh->UpdateSectionConfig(FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, Tile), FRealtimeMeshSectionConfig(Tile));
-	}
+	// Creating the buffer set creates one section per poly group, and the section for poly group i
+	// draws with material slot i. To use another slot, call UpdateSectionConfigKeepCollision with the
+	// section's key (FRealtimeMeshSectionKey::CreateForPolyGroup) and a new FRealtimeMeshSectionConfig.
+	RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("Tiles")), MoveTemp(StreamSet));
 
 	VerifyMeshBuilt();
 }

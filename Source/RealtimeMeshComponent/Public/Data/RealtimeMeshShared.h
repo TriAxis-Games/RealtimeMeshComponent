@@ -17,32 +17,24 @@ namespace RealtimeMesh
 {
 	struct FRealtimeMeshUpdateContext;
 
-	// DUP-027: Shared KeyFuncs for TSet<TSharedRef<InElementType>> indexed by a key retrieved
-	// via InElementType::GetKey_AssumesLocked(). The owning element type must befriend the
-	// concrete specialization so this template can read its (protected) key accessor.
+	// KeyFuncs for TSet<TSharedRef<InElementType>> keyed by GetKey_AssumesLocked(). The element
+	// type must befriend the specialization, since that accessor is protected.
 	template <typename InElementType, typename InKeyType>
 	struct TRealtimeMeshRefKeyFuncs : BaseKeyFuncs<TSharedRef<InElementType>, InKeyType, false>
 	{
 		using ElementInitType = typename BaseKeyFuncs<TSharedRef<InElementType>, InKeyType, false>::ElementInitType;
 		using KeyInitType = typename BaseKeyFuncs<TSharedRef<InElementType>, InKeyType, false>::KeyInitType;
 
-		/**
-		 * @return The key used to index the given element.
-		 */
 		static KeyInitType GetSetKey(ElementInitType Element)
 		{
 			return Element->GetKey_AssumesLocked();
 		}
 
-		/**
-		 * @return True if the keys match.
-		 */
 		static bool Matches(KeyInitType A, KeyInitType B)
 		{
 			return A == B;
 		}
 
-		/** Calculates a hash index for a key. */
 		static uint32 GetKeyHash(KeyInitType Key)
 		{
 			return GetTypeHash(Key);
@@ -98,13 +90,8 @@ namespace RealtimeMesh
 	// ReSharper restore CppExpressionWithoutSideEffects
 
 
-	// DUP-008: shared accumulate-hull of child bounds. FRealtimeMesh (over its LODs),
-	// FRealtimeMeshLOD (over its section groups), and FRealtimeMeshBufferSet (over its
-	// sections) folded their children's bounds with a verbatim-identical loop in their
-	// FinalizeUpdate paths. The iteration order and the left-folded `+` sequence are
-	// preserved exactly (the first set child seeds, each subsequent set child is added as
-	// `*NewBounds + *ChildBounds`, unset children are skipped) so the accumulated
-	// floating-point bounds stay bit-identical to the pre-collapse loops.
+	// Union of the children's set bounds, skipping unset ones. Keep the iteration order and
+	// left-folded `+` so the floating-point result stays bit-stable.
 	template <typename RangeType, typename ProjectionType>
 	TOptional<FBoxSphereBounds3f> AccumulateBounds(const RangeType& Elements, ProjectionType Projection)
 	{
@@ -125,11 +112,7 @@ namespace RealtimeMesh
 		return NewBounds;
 	}
 
-	// DUP-008: separate overload for the hull variant used by
-	// FRealtimeMeshBufferSet::GetInUseRange. Unlike AccumulateBounds this folds plain
-	// (never-unset) stream ranges with `Hull` rather than `+`, so it is kept distinct per
-	// the §3 duplication map. The first element seeds; each subsequent element is folded as
-	// `NewRange->Hull(Projection(Element))`, preserving the exact call order and fold shape.
+	// Hull of the children's stream ranges; unset only if Elements is empty.
 	template <typename RangeType, typename ProjectionType>
 	TOptional<FRealtimeMeshStreamRange> AccumulateStreamRangeHull(const RangeType& Elements, ProjectionType Projection)
 	{
@@ -147,7 +130,8 @@ namespace RealtimeMesh
 	}
 
 
-	enum class ERealtimeMeshChangeType
+	// Unused by RMC: nothing raises or consumes these. FRealtimeMeshUpdateCommittedEvent reports what an update changed.
+	enum class UE_DEPRECATED(5.8, "Unused by RMC.") ERealtimeMeshChangeType
 	{
 		Unknown,
 		Added,
@@ -155,45 +139,42 @@ namespace RealtimeMesh
 		Removed
 	};
 
-	DECLARE_MULTICAST_DELEGATE_ThreeParams(FRealtimeMeshStreamChangedEvent, const FRealtimeMeshBufferSetKey&, const FRealtimeMeshStreamKey&, ERealtimeMeshChangeType);
-	DECLARE_MULTICAST_DELEGATE_TwoParams(FRealtimeMeshStreamPropertyChangedEvent, const FRealtimeMeshBufferSetKey&, const FRealtimeMeshStreamKey&);
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	using FRealtimeMeshStreamChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshBufferSetKey&, const FRealtimeMeshStreamKey&, ERealtimeMeshChangeType)>;
+	using FRealtimeMeshStreamPropertyChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshBufferSetKey&, const FRealtimeMeshStreamKey&)>;
 
-	DECLARE_MULTICAST_DELEGATE_TwoParams(FRealtimeMeshSectionChangedEvent, const FRealtimeMeshSectionKey&, ERealtimeMeshChangeType);
-	DECLARE_MULTICAST_DELEGATE_OneParam(FRealtimeMeshSectionPropertyChangedEvent, const FRealtimeMeshSectionKey&);
+	using FRealtimeMeshSectionChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshSectionKey&, ERealtimeMeshChangeType)>;
+	using FRealtimeMeshSectionPropertyChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshSectionKey&)>;
 
-	DECLARE_MULTICAST_DELEGATE_TwoParams(FRealtimeMeshSectionGroupChangedEvent, const FRealtimeMeshBufferSetKey&, ERealtimeMeshChangeType);
-	DECLARE_MULTICAST_DELEGATE_OneParam(FRealtimeMeshSectionGroupPropertyChangedEvent, const FRealtimeMeshBufferSetKey&);
+	using FRealtimeMeshSectionGroupChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshBufferSetKey&, ERealtimeMeshChangeType)>;
+	using FRealtimeMeshSectionGroupPropertyChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshBufferSetKey&)>;
 
-	DECLARE_MULTICAST_DELEGATE_TwoParams(FRealtimeMeshLODChangedEvent, const FRealtimeMeshLODKey&, ERealtimeMeshChangeType);
-	DECLARE_MULTICAST_DELEGATE_OneParam(FRealtimeMeshLODPropertyChangedEvent, const FRealtimeMeshLODKey&);
+	using FRealtimeMeshLODChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshLODKey&, ERealtimeMeshChangeType)>;
+	using FRealtimeMeshLODPropertyChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(const FRealtimeMeshLODKey&)>;
 
-	DECLARE_MULTICAST_DELEGATE(FRealtimeMeshPropertyChangedEvent);
-	DECLARE_MULTICAST_DELEGATE_TwoParams(FRealtimeMeshRenderDataChangedEvent, bool, int32);
+	using FRealtimeMeshPropertyChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void()>;
+	using FRealtimeMeshRenderDataChangedEvent UE_DEPRECATED(5.8, "Unused by RMC.") = TMulticastDelegate<void(bool, int32)>;
 
-
-	DECLARE_DELEGATE(FRealtimeMeshRequestEndOfFrameUpdateDelegate);
-	DECLARE_DELEGATE_ThreeParams(FRealtimeMeshCollisionUpdateDelegate, const TSharedRef<TPromise<ERealtimeMeshCollisionUpdateResult>>&,
-	                             const TSharedRef<FRealtimeMeshCollisionInfo>&, bool);
+	using FRealtimeMeshRequestEndOfFrameUpdateDelegate UE_DEPRECATED(5.8, "Unused by RMC.") = TDelegate<void()>;
+	using FRealtimeMeshCollisionUpdateDelegate UE_DEPRECATED(5.8, "Unused by RMC.") = TDelegate<void(const TSharedRef<TPromise<ERealtimeMeshCollisionUpdateResult>>&,
+		const TSharedRef<FRealtimeMeshCollisionInfo>&, bool)>;
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	DECLARE_MULTICAST_DELEGATE(FRealtimeMeshSimpleEvent);
 
 	/**
-	 * Broadcast by FRealtimeMeshUpdateContext::Commit after FinalizeUpdate, while the mesh
-	 * write lock is still held, on whichever thread committed the batch. The update context's
-	 * GetState() dirty trees describe exactly what this batch touched. Subscribers must copy
-	 * out whatever they need and return quickly: no mesh write/edit calls, no blocking, no
-	 * assumption of the game thread. Used by optional layers (e.g. net sync) to observe
-	 * per-LOD/section-group/stream change granularity that is otherwise discarded.
+	 * Broadcast from FRealtimeMeshUpdateContext::Commit after FinalizeUpdate, with the write lock
+	 * held, on the committing thread (not necessarily the game thread). GetState()'s dirty trees
+	 * describe what the batch touched. Subscribers must copy what they need and return quickly:
+	 * no mesh edits, no blocking.
 	 */
 	DECLARE_MULTICAST_DELEGATE_OneParam(FRealtimeMeshUpdateCommittedEvent, FRealtimeMeshUpdateContext&);
 
+	class FRealtimeMeshRayTracingState;
+
 	/**
-	 * Per-mesh shared state: lock, name, weak back-pointers to the UObject layer
-	 * and the render-thread proxy, and the mesh-level event broker. No factory
-	 * methods — type-tier construction lives on FRealtimeMesh (data side) and
-	 * FRealtimeMeshProxy (render side), where the leaf type info actually exists.
-	 *
-	 * Holds no virtuals; concrete leaves don't subclass this.
+	 * Per-mesh shared state: lock, name, weak back-pointers to the UObject and render proxy, and
+	 * mesh-level events. Not meant to be subclassed; type-specific construction lives on FRealtimeMesh.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshContext : public TSharedFromThis<FRealtimeMeshContext>
 	{
@@ -205,17 +186,22 @@ namespace RealtimeMesh
 		FRealtimeMeshProxyWeakPtr Proxy;
 
 		FRealtimeMeshSimpleEvent OnRenderProxyRequiresUpdateEvent;
+		FRealtimeMeshSimpleEvent OnRenderProxyAdoptedEvent;
 		FRealtimeMeshSimpleEvent OnBoundsChangedEvent;
 		FRealtimeMeshUpdateCommittedEvent OnUpdateCommittedEvent;
 
-	public:
-		~FRealtimeMeshContext() = default;
+		TUniquePtr<FRealtimeMeshRayTracingState> RayTracingState;
 
-		FRealtimeMeshContext()
-		{
-		}
+	public:
+		~FRealtimeMeshContext();
+
+		FRealtimeMeshContext();
+
+		/** Ray tracing state shared by every version of the mesh. Defined in the render proxy's private code. */
+		FRealtimeMeshRayTracingState& GetRayTracingState() const { return *RayTracingState; }
 
 		void SetOwnerMesh(URealtimeMesh* InOwningMesh, const FRealtimeMeshRef& InOwner);
+		UE_DEPRECATED(5.8, "Unused: the render proxy belongs to FRealtimeMesh. Use FRealtimeMesh::GetRenderProxy.")
 		void SetProxy(const FRealtimeMeshProxyRef& InProxy) { Proxy = InProxy; }
 
 		FRealtimeMeshGuard& GetGuard() const { return Guard; }
@@ -224,43 +210,45 @@ namespace RealtimeMesh
 
 		URealtimeMesh* GetOwningMesh() const { return OwningMesh.Get(); }
 		FRealtimeMeshPtr GetOwner() const { return Owner.Pin(); }
+		UE_DEPRECATED(5.8, "Null unless SetProxy was called: the render proxy belongs to FRealtimeMesh. Use FRealtimeMesh::GetRenderProxy.")
 		FRealtimeMeshProxyPtr GetProxy() const { return Proxy.Pin(); }
 
+		/** The feature level the mesh's render resources are made for: always GMaxRHIFeatureLevel. */
 		ERHIFeatureLevel::Type GetFeatureLevel() const;
 
 		bool WantsStreamOnGPU(const FRealtimeMeshStreamKey& StreamKey) const
 		{
-			static const TSet WantedStreams =
-			{
-				FRealtimeMeshStreams::Position,
-				FRealtimeMeshStreams::Tangents,
-				FRealtimeMeshStreams::TexCoords,
-				FRealtimeMeshStreams::Color,
-				FRealtimeMeshStreams::Triangles
-			};
-			return WantedStreams.Contains(StreamKey);
+			const FRealtimeMeshStreamSchema* Schema = FRealtimeMeshStreamSchema::Find(StreamKey);
+			return Schema && Schema->bBoundOnGPU;
 		}
 
 
+		/** Game thread: a published version needs the mesh's scene proxies recreated. */
 		FRealtimeMeshSimpleEvent& OnRenderProxyRequiresUpdate() { return OnRenderProxyRequiresUpdateEvent; }
+		/**
+		 * Game thread: no scene proxy of the mesh needs recreating for a published version; each takes it between
+		 * frames or at its static mesh regather, which the components start by sending their transforms.
+		 */
+		FRealtimeMeshSimpleEvent& OnRenderProxyAdopted() { return OnRenderProxyAdoptedEvent; }
 		FRealtimeMeshSimpleEvent& OnBoundsChanged() { return OnBoundsChangedEvent; }
 		FRealtimeMeshUpdateCommittedEvent& OnUpdateCommitted() { return OnUpdateCommittedEvent; }
 
 
-		// Non-virtual forwarders. The polymorphic dispatch lives on FRealtimeMesh
-		// (data side) and FRealtimeMeshProxy (render side); these are thin
-		// conveniences so children can still write `Context->CreateX(K)`
-		// without manually pinning the back-reference. All cold-path; the Pin
-		// cost is negligible vs. the construction itself.
+		// Factory conveniences so children can call Context->CreateX(K) without pinning the owner.
 		FRealtimeMeshSectionRef     CreateSection(const FRealtimeMeshSectionKey& InKey) const;
-		FRealtimeMeshSectionGroupRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const;
+		FRealtimeMeshBufferSetRef   CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const;
 		FRealtimeMeshLODRef         CreateLOD(const FRealtimeMeshLODKey& InKey) const;
 		FRealtimeMeshUpdateStateRef CreateUpdateState() const;
 
 		FRealtimeMeshSectionProxyRef     CreateSectionProxy(const FRealtimeMeshSectionKey& InKey) const;
-		FRealtimeMeshSectionGroupProxyRef CreateSectionGroupProxy(const FRealtimeMeshBufferSetKey& InKey) const;
+		FRealtimeMeshBufferSetProxyRef   CreateBufferSetProxy(const FRealtimeMeshBufferSetKey& InKey) const;
 		FRealtimeMeshLODProxyRef         CreateLODProxy(const FRealtimeMeshLODKey& InKey) const;
 		FRealtimeMeshVertexFactoryRef    CreateVertexFactory() const;
+
+		UE_DEPRECATED(5.8, "Use CreateBufferSet.")
+		FRealtimeMeshBufferSetRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const { return CreateBufferSet(InKey); }
+		UE_DEPRECATED(5.8, "Use CreateBufferSetProxy.")
+		FRealtimeMeshBufferSetProxyRef CreateSectionGroupProxy(const FRealtimeMeshBufferSetKey& InKey) const { return CreateBufferSetProxy(InKey); }
 
 	};
 }

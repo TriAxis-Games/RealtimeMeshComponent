@@ -8,20 +8,17 @@ using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_LODs::ARealtimeMeshExample_Simple_LODs()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_LODs",
 		"URealtimeMeshSimple: four LODs, each a differently rotated/colored box, so LOD switches are easy to see.");
 }
 
-void ARealtimeMeshExample_Simple_LODs::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_LODs::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 
 	RealtimeMesh->SetupMaterialSlot(0, "PrimaryMaterial");
-
-	// Tighten LOD0's screen size so the lower LODs actually get a chance to show.
-	RealtimeMesh->UpdateLODConfig(0, FRealtimeMeshLODConfig(0.75));
 
 	const FColor Colors[4] = { FColor::White, FColor::Blue, FColor::Red, FColor::Green };
 	const FTransform3f Transforms[4] = {
@@ -38,18 +35,11 @@ void ARealtimeMeshExample_Simple_LODs::OnConstruction(const FTransform& Transfor
 			RealtimeMesh->AddLOD(FRealtimeMeshLODConfig(FMath::Pow(0.5f, LODIndex)));
 		}
 
-		// AppendBoxMesh builds the whole StreamSet through its own internal builder, so we must
-		// NOT bind a second builder (e.g. TRealtimeMeshBuilderLocal) to the same set — a stream
-		// can only belong to one linkage at a time or BindStream will assert.
 		FRealtimeMeshStreamSet StreamSet;
 		URealtimeMeshBasicShapeTools::AppendBoxMesh(StreamSet, FVector3f(100.0f, 100.0f, 100.0f), Transforms[LODIndex], 0, Colors[LODIndex]);
 
-		// Section groups are keyed per LOD.
-		const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(LODIndex, FName("Box"));
-		const FRealtimeMeshSectionKey PolyGroup0SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0);
-
-		RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-		RealtimeMesh->UpdateSectionConfig(PolyGroup0SectionKey, FRealtimeMeshSectionConfig(0));
+		// Buffer sets are keyed per LOD.
+		RealtimeMesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(LODIndex, FName("Box")), MoveTemp(StreamSet));
 	}
 
 	VerifyMeshBuilt();

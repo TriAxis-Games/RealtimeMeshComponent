@@ -3,28 +3,31 @@
 #pragma once
 
 #include "RealtimeMeshCore.h"
+#include "Core/RealtimeMeshEngineCompat.h"
 #include "Rendering/NaniteResources.h"
 #include "Rendering/NaniteStreamingManager.h"
 #include "RealtimeMeshComponentModule.h"
 
-// Standard library last: on MSVC, pulling <atomic> in before the engine's platform
-// headers poisons the compiler-intrinsic setup that FWindowsPlatformAtomics relies on,
-// surfacing as "'_InterlockedIncrement': is not a member of 'FWindowsPlatformAtomics'"
-// from deep inside engine headers such as IO/IoBuffer.h.
+// Standard library last: on MSVC, <atomic> before the engine's platform headers breaks
+// FWindowsPlatformAtomics ("'_InterlockedIncrement': is not a member of 'FWindowsPlatformAtomics'").
 #include <atomic>
 
-// ================================================================================================
-// FRealtimeMeshNaniteResources — the RMC runtime Nanite resource, in three build tiers (see
-// RMC-Plan-Nanite-Stock-Engine-Fallback). The public API is byte-for-byte identical across tiers so
-// no caller changes: Create / CreateFromCopy / Clone / Consume / HasValidData / GetBounds /
-// InitResources(const UObject*) / ReleaseResources() / ClearRuntimeState / GetNaniteProvider().
+// FRealtimeMeshNaniteResources: the runtime Nanite resource, in three build tiers with an identical
+// public API (Create / CreateFromCopy / Clone / Consume / HasValidData / GetBounds / InitResources /
+// ReleaseResources / ClearRuntimeState / GetNaniteProvider).
 //
 //   Tier A (RMC_NANITE_ENGINE_PROVIDER):  provider fork. Subclass ::Nanite::FResourcesProvider, own
 //                                         the provision arrays, serve pages via UploadPageBytesForProvider.
-//   Tier B (RMC_NANITE_AVAILABLE only):   stock 5.7. Wrap a real ::Nanite::FResources; streaming pages
-//                                         become in-memory bulk data served by the stock streaming path.
+//   Tier B (RMC_NANITE_AVAILABLE only):   stock engine. Wrap a real ::Nanite::FResources; streaming pages
+//                                         become in-memory bulk data served by the stock streaming path,
+//                                         which only works in editor builds (RMC_NANITE_IN_MEMORY_STREAMING).
 //   Tier C (neither):                     unavailable. Stubs; Create* return null with a one-time warning.
-// ================================================================================================
+
+// Whether streaming pages can be served from memory. The provider fork serves them itself. A stock
+// engine reads in-memory bulk data only in editor builds; elsewhere every streaming page request is an
+// IoDispatcher read keyed by the bulk data's chunk id, which in-memory bulk data doesn't have, so the
+// pages never arrive. Without it, Nanite resources must be built fully resident.
+#define RMC_NANITE_IN_MEMORY_STREAMING (RMC_NANITE_ENGINE_PROVIDER || WITH_EDITOR)
 
 namespace RealtimeMesh
 {
@@ -42,34 +45,65 @@ namespace RealtimeMesh
 
 	using FRealtimeMeshNaniteResourcesPtr = TUniquePtr<FRealtimeMeshNaniteResources, FRealtimeMeshNaniteResourcesDeleter>;
 
-	// The one visible seam between tiers (§4.1). Field-access code (RuntimeResourceID, HierarchyOffset,
-	// AssemblyTransformOffset, ImposterIndex, NumClusters, ...) compiles identically under both aliases
-	// because the fork hoisted those identity fields onto the base unchanged and stock keeps them on
-	// FResources. Only array access differs (getters on the fork base vs fields on stock FResources).
+	// The one visible seam between tiers. Identity fields (RuntimeResourceID, HierarchyOffset, NumClusters, ...)
+	// are accessed identically under both aliases; only array access differs (getters on the fork base vs
+	// fields on stock FResources).
 #if RMC_NANITE_ENGINE_PROVIDER
-	// Fork: the polymorphic base every Nanite resource implements.
 	using FRealtimeMeshNaniteEngineResources = ::Nanite::FResourcesProvider;
 #else
-	// Stock: the concrete cooked resource type (which carries the same identity fields).
 	using FRealtimeMeshNaniteEngineResources = ::Nanite::FResources;
+#endif
+
+#if RMC_NANITE_AVAILABLE
+	// The streaming-manager registration both resource tiers share: the checks before registering, the
+	// registered flag, and the reset of the engine resource's runtime identity. Each tier passes its own
+	// engine call. InitResources and ReleaseResources have the engine's enqueue-to-render-thread contract.
+	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshNaniteRegistration
+	{
+		FRealtimeMeshNaniteRegistration() = default;
+		// Starts unregistered. Copying a registered instance is a lifetime bug: the copy would duplicate the
+		// engine identity without a registration.
+		FRealtimeMeshNaniteRegistration(const FRealtimeMeshNaniteRegistration& Other);
+		FRealtimeMeshNaniteRegistration& operator=(const FRealtimeMeshNaniteRegistration&) = delete;
+
+		bool IsRegistered() const { return bIsInitialized.load(std::memory_order_relaxed); }
+
+		// Registers through Register unless already registered; logs and skips data that can't be registered.
+		void Init(const FRealtimeMeshNaniteEngineResources& Resources, const UObject* OwningMesh, bool bHasValidData, bool bHasHierarchyNodes,
+			TFunctionRef<void()> Register);
+
+		// Unregisters through Unregister and returns its result; false when not registered.
+		bool Release(const FRealtimeMeshNaniteEngineResources& Resources, TFunctionRef<bool()> Unregister);
+
+		// Resets the runtime identity the engine assigns at registration, so a copied resource never carries
+		// a live RuntimeResourceID into InitResources. Ensure-fails, changing nothing, while registered.
+		void ClearRuntimeState(FRealtimeMeshNaniteEngineResources& Resources) const;
+
+	private:
+		// Written on the game thread (Init), read by the deleter's Release on whichever thread drops the last
+		// shared reference (game or render). Relaxed: it only gates whether Release runs, with no
+		// happens-before dependency.
+		std::atomic<bool> bIsInitialized{false};
+
+#if !UE_BUILD_SHIPPING
+		// Owner name for the Release log line, which has no owner parameter.
+		FString AuditOwnerName;
+#endif
+	};
 #endif
 
 
 #if RMC_NANITE_ENGINE_PROVIDER
-	// ============================================================================================
-	// Tier A — provider fork.
-	// ============================================================================================
-	// Inherits FResourcesProvider directly — the polymorphic base for Nanite resources — so we don't carry
-	// the cooked FResources subobject's empty arrays, FByteBulkData StreamablePages, or WITH_EDITOR DDC
-	// machinery. RMC owns its provision arrays (Own*) and exposes them via the const virtual getters;
-	// streaming pages are served from a plain TArray<uint8> via the GetPageFixupChunk / InstallPage overrides.
+	// Tier A: provider fork.
+	// Inherits FResourcesProvider directly to avoid carrying FResources' bulk data and editor DDC machinery.
+	// RMC owns the provision arrays (Own*) and serves streaming pages from a plain TArray<uint8>.
 	struct FRealtimeMeshNaniteResources : public ::Nanite::FResourcesProvider
 	{
 		friend struct FRealtimeMeshNaniteResourcesDeleter;
 	private:
 		TArray<uint8>							OwnRootData;
-		// Concatenated streaming-page bytes. Each page begins with its FFixupChunk; PageStreamingStates[i]
-		// .BulkOffset / .BulkSize index into this array. BulkSize - PageSize == FixupChunkSize.
+		// Concatenated streaming pages, each starting with its FFixupChunk. Indexed by PageStreamingStates[i]
+		// BulkOffset/BulkSize; BulkSize - PageSize == FixupChunkSize.
 		TArray<uint8>							OwnStreamingPagesData;
 		TArray<::Nanite::FPackedHierarchyNode>	OwnHierarchyNodes;
 		TArray<uint32>							OwnHierarchyRootOffsets;
@@ -81,20 +115,7 @@ namespace RealtimeMesh
 		TArray<uint16>							OwnImposterAtlas;
 
 		FBoxSphereBounds3f Bounds;
-		// Nanite resource-sharing: written on the game thread (InitResources) and read by the custom
-		// deleter's ReleaseResources() on whatever thread drops the last shared reference (game thread for
-		// the mesh's ref, render thread for a scene-proxy ref). Atomic (relaxed) to avoid a formal data
-		// race — it only gates whether ReleaseResources runs, with no happens-before dependency, mirroring
-		// the bHasNaniteData precedent (PROXY-F17). With E2 the engine no longer writes provider hierarchy
-		// memory, so a shared immutable payload can safely back many registrations.
-		std::atomic<bool> bIsInitialized;
-
-#if !UE_BUILD_SHIPPING
-		// Cached owner identity so the register/unregister diagnostic pairs can be matched per mesh in logs
-		// (ReleaseResources has no OwningMesh param). Non-Shipping only; not an audit — E2 removed the
-		// hierarchy-hash audit machinery entirely (the engine no longer writes provider memory).
-		FString AuditOwnerName;
-#endif
+		FRealtimeMeshNaniteRegistration Registration;
 
 
 		FRealtimeMeshNaniteResources(::Nanite::FResources&& InResources, TArray<uint8>&& InStreamingPagesData, const FBoxSphereBounds3f& InBounds)
@@ -109,9 +130,7 @@ namespace RealtimeMesh
 			, OwnAssemblyBoneAttachmentData(MoveTemp(InResources.AssemblyBoneAttachmentData))
 			, OwnImposterAtlas(MoveTemp(InResources.ImposterAtlas))
 			, Bounds(InBounds)
-			, bIsInitialized(false)
 		{
-			// Copy cached scalars from the builder's temp into our FResourcesProvider base.
 			NumRootPages		= InResources.NumRootPages;
 			NumClusters			= InResources.NumClusters;
 			ResourceFlags		= InResources.ResourceFlags;
@@ -136,11 +155,8 @@ namespace RealtimeMesh
 			, OwnAssemblyBoneAttachmentData(Other.OwnAssemblyBoneAttachmentData)
 			, OwnImposterAtlas(Other.OwnImposterAtlas)
 			, Bounds(Other.Bounds)
-			, bIsInitialized(false)
+			, Registration(Other.Registration)
 		{
-			// Copying a registered (initialized) instance is a lifetime bug: the copy holds no engine
-			// registration yet duplicates identity state. Guard identically to the move ctor.
-			check(!Other.bIsInitialized.load(std::memory_order_relaxed));
 			NumRootPages		= Other.NumRootPages;
 			NumClusters			= Other.NumClusters;
 			ResourceFlags		= Other.ResourceFlags;
@@ -165,10 +181,8 @@ namespace RealtimeMesh
 			, OwnAssemblyBoneAttachmentData(MoveTemp(Other.OwnAssemblyBoneAttachmentData))
 			, OwnImposterAtlas(MoveTemp(Other.OwnImposterAtlas))
 			, Bounds(Other.Bounds)
-			, bIsInitialized(false)
+			, Registration(Other.Registration)
 		{
-			// Moving a registered instance is a lifetime bug (see the copy ctor).
-			check(!Other.bIsInitialized.load(std::memory_order_relaxed));
 			NumRootPages		= Other.NumRootPages;
 			NumClusters			= Other.NumClusters;
 			ResourceFlags		= Other.ResourceFlags;
@@ -183,8 +197,8 @@ namespace RealtimeMesh
 		}
 
 	public:
-		// Polymorphic data-getter overrides — return const views into RMC-owned storage. All const: with E2
-		// the engine patches hierarchy fixups into upload staging, never back into this memory.
+		// Const views into RMC-owned storage. The engine patches hierarchy fixups into upload staging, never
+		// back into this memory, so one immutable payload can safely back many registrations.
 		virtual TConstArrayView<uint8>							GetRootData() const override					{ return OwnRootData; }
 		virtual TConstArrayView<::Nanite::FPackedHierarchyNode>	GetHierarchyNodes() const override				{ return OwnHierarchyNodes; }
 		virtual TConstArrayView<uint32>							GetHierarchyRootOffsets() const override		{ return OwnHierarchyRootOffsets; }
@@ -195,10 +209,8 @@ namespace RealtimeMesh
 		virtual TConstArrayView<uint32>							GetAssemblyBoneAttachmentData() const override	{ return OwnAssemblyBoneAttachmentData; }
 		virtual TConstArrayView<uint16>							GetImposterAtlas() const override				{ return OwnImposterAtlas; }
 
-		// Streaming hooks. Bytes are always in memory, so RequestPage is always Available; GetPageFixupChunk
-		// returns a pointer into OwnStreamingPagesData at the page's BulkOffset; InstallPage hands the
-		// post-fixup-chunk bytes to FStreamingManager::UploadPageBytesForProvider which queues them in the
-		// shared transcode upload (same path cooked uses).
+		// Streaming hooks. Pages are always resident, so RequestPage is always Available; InstallPage uploads
+		// the bytes after the fixup chunk through the same transcode path cooked meshes use.
 		virtual ::Nanite::EStreamingPageRequestResult RequestPage(::Nanite::FStreamingHookContext, const ::Nanite::FPageKey&, uint32) override
 		{
 			return ::Nanite::EStreamingPageRequestResult::Available;
@@ -222,7 +234,6 @@ namespace RealtimeMesh
 
 	public:
 		FRealtimeMeshNaniteResources()
-			: bIsInitialized(false)
 		{
 			ClearRuntimeState();
 		}
@@ -235,8 +246,8 @@ namespace RealtimeMesh
 			return FRealtimeMeshNaniteResourcesPtr(new FRealtimeMeshNaniteResources(MoveTemp(InResources), MoveTemp(InStreamingPagesData), InBounds));
 		}
 
-		// Compatibility wrapper for callers that produce a `::Nanite::FResources` with bytes in StreamablePages
-		// (e.g. the prebuilt-data import path). Locks the bulk data, copies into a plain TArray, unlocks.
+		// For callers holding an ::Nanite::FResources with pages in StreamablePages (e.g. prebuilt-data import).
+		// Bulk data must already be loaded; it's copied into a plain TArray.
 		static FRealtimeMeshNaniteResourcesPtr CreateFromCopy(const ::Nanite::FResources& InResources, const FBoxSphereBounds3f& InBounds)
 		{
 			::Nanite::FResources ResourcesCopy = InResources;
@@ -267,143 +278,48 @@ namespace RealtimeMesh
 
 		const FBoxSphereBounds3f& GetBounds() const { return Bounds; }
 
-		// Note: matches the FResourcesProvider::InitResources signature so it overrides; we add RMC's
-		// data-validity checks before delegating to the base body.
+		// Overrides FResourcesProvider::InitResources, adding validity checks first.
 		virtual void InitResources(const UObject* OwningMesh) override
 		{
-			check(IsValid(OwningMesh));
-			if (bIsInitialized.load(std::memory_order_relaxed))
-			{
-				return;
-			}
-
-			if (!HasValidData())
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Attempting to initialize Nanite resources with invalid data for mesh: %s"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-				return;
-			}
-
-			if (OwnHierarchyNodes.IsEmpty())
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Missing hierarchy nodes for Nanite mesh: %s"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-				return;
-			}
-
-			if (NumClusters == 0)
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Nanite mesh has 0 clusters for mesh: %s - this may cause render issues"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-			}
-
-			::Nanite::FResourcesProvider::InitResources(OwningMesh);
-			bIsInitialized.store(true, std::memory_order_relaxed);
-#if !UE_BUILD_SHIPPING
-			// Cache owner identity for the ReleaseResources diagnostic (which has no OwningMesh param).
-			AuditOwnerName = OwningMesh ? OwningMesh->GetName() : FString(TEXT("NULL"));
-#endif
-			// Registration diagnostic (Nanite resource-sharing): one line per streaming-manager Add.
-			// With instance sharing this should fire once per Nanite *data change*, not once per proxy
-			// recreate. Enable with: Log LogRealtimeMesh Verbose.
-			// NOTE: RuntimeResourceID is intentionally NOT logged here — it is assigned later on the render
-			// thread by FStreamingManager::Add and is still MAX_uint32 at this point.
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite InitResources (register) for mesh: %s"),
-				OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
+			Registration.Init(*this, OwningMesh, HasValidData(), !OwnHierarchyNodes.IsEmpty(),
+				[this, OwningMesh]() { ::Nanite::FResourcesProvider::InitResources(OwningMesh); });
 		}
 
 		virtual bool ReleaseResources() override
 		{
-			if (!bIsInitialized.load(std::memory_order_relaxed))
-			{
-				return false;
-			}
-#if !UE_BUILD_SHIPPING
-			const uint32 DiagRuntimeResourceID = RuntimeResourceID;
-#endif
-			const bool bResult = ::Nanite::FResourcesProvider::ReleaseResources();
-			bIsInitialized.store(false, std::memory_order_relaxed);
-			// Registration diagnostic (Nanite resource-sharing): one line per streaming-manager Remove,
-			// i.e. when the last shared reference to a registered instance drops.
-#if !UE_BUILD_SHIPPING
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite ReleaseResources (unregister) for mesh: %s [RuntimeResourceID=%u]"),
-				*AuditOwnerName, DiagRuntimeResourceID);
-#else
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite ReleaseResources (unregister)"));
-#endif
-			return bResult;
+			return Registration.Release(*this, [this]() { return ::Nanite::FResourcesProvider::ReleaseResources(); });
 		}
 
-		// Polymorphic pointer for engine APIs that take FResourcesProvider* (aliased as
-		// FRealtimeMeshNaniteEngineResources across tiers).
+		// For engine APIs that take the tier's engine resource type.
 		FRealtimeMeshNaniteEngineResources* GetNaniteProvider() { return this; }
 		const FRealtimeMeshNaniteEngineResources* GetNaniteProvider() const { return this; }
 
-		void ClearRuntimeState()
-		{
-			if (!ensure(!bIsInitialized.load(std::memory_order_relaxed)))
-			{
-				return;
-			}
-
-			static const ::Nanite::FResources NullResources;
-			RuntimeResourceID = NullResources.RuntimeResourceID;
-			HierarchyOffset = NullResources.HierarchyOffset;
-			RootPageIndex = NullResources.RootPageIndex;
-#if RMC_ENGINE_BELOW_5_8
-			// 5.8 removed FResources::ImposterIndex (Nanite imposters dropped); the proxy guards its reads
-			// the same way (RealtimeMeshNaniteProxy.cpp).
-			ImposterIndex = NullResources.ImposterIndex;
-#endif
-			NumHierarchyNodes = NullResources.NumHierarchyNodes;
-			NumResidentClusters = NullResources.NumResidentClusters;
-			PersistentHash = NullResources.PersistentHash;
-#if RMC_ENGINE_ABOVE_5_6
-			AssemblyTransformOffset = NullResources.AssemblyTransformOffset;
-			NumHierarchyDwords = NullResources.NumHierarchyDwords;
-#endif
-#if WITH_EDITOR
-			// ResourceName lives on the FResourcesProvider base now (the cooked path sets it in InitResources);
-			// nothing else editor-only lives on the base, so the DDC clears are gone.
-			ResourceName = FString();
-#endif
-		}
+		void ClearRuntimeState() { Registration.ClearRuntimeState(*this); }
 	};
 
 #elif RMC_NANITE_AVAILABLE
-	// ============================================================================================
-	// Tier B — stock 5.7. Wrap a real ::Nanite::FResources.
-	// ============================================================================================
-	// Public API byte-for-byte identical to tier A. The builder's streaming-page blob becomes in-memory
-	// bulk data; the stock streaming manager serves those pages straight from resident bulk (the
-	// IsBulkDataLoaded() memory path) — full streaming, no disk/DDC backing. The shared-live-instance
-	// ownership model (TSharedPtr master, refcount per proxy generation, deleter = ReleaseResources +
-	// RT-deferred delete) carries over unchanged: stock FResources::InitResources/ReleaseResources have the
-	// same enqueue-to-render-thread contract, and one registration serving many proxies is the engine's own
-	// static-mesh model.
+	// Tier B: stock engine, wrapping a real ::Nanite::FResources.
+	// Streaming pages become in-memory bulk data that the stock streaming manager serves from resident
+	// memory (no disk/DDC backing), which it only does in editor builds (RMC_NANITE_IN_MEMORY_STREAMING).
+	// Same shared-instance ownership model as tier A: stock InitResources/ReleaseResources have the same
+	// enqueue-to-render-thread contract.
 	struct FRealtimeMeshNaniteResources
 	{
 		friend struct FRealtimeMeshNaniteResourcesDeleter;
 	private:
 		::Nanite::FResources	Resources;			// engine-owned lifecycle from here on
 		FBoxSphereBounds3f		Bounds;
-		std::atomic<bool>		bIsInitialized;		// same semantics/comment as tier A
-		// Cached because the engine empties RootData after root upload in non-editor builds — reading
-		// RootData.Num() post-registration would flip HasValidData() to false and proxies would drop the mesh.
+		FRealtimeMeshNaniteRegistration Registration;
+		// Cached because the engine empties RootData after root upload in non-editor builds, which would
+		// otherwise flip HasValidData() to false and make proxies drop the mesh.
 		bool					bHasData = false;
-
-#if !UE_BUILD_SHIPPING
-		FString AuditOwnerName;		// register/unregister diagnostic pairing (same role as tier A)
-#endif
 
 		FRealtimeMeshNaniteResources(::Nanite::FResources&& InResources, TArray<uint8>&& InStreamingPagesData, const FBoxSphereBounds3f& InBounds)
 			: Resources(MoveTemp(InResources))
 			, Bounds(InBounds)
-			, bIsInitialized(false)
 		{
-			// One unavoidable copy (bulk data has no adopt-buffer API); steady-state memory is the same once
-			// the source TArray frees. BULKDATA_ForceInlinePayload is belt-and-braces on never-serialized
-			// runtime bulk data (the data is memory-resident by construction).
+			// One unavoidable copy: bulk data has no adopt-buffer API. ForceInlinePayload is defensive;
+			// this bulk data is never serialized.
 			if (InStreamingPagesData.Num() > 0)
 			{
 				Resources.StreamablePages.Lock(LOCK_READ_WRITE);
@@ -413,37 +329,32 @@ namespace RealtimeMesh
 				Resources.StreamablePages.SetBulkDataFlags(BULKDATA_ForceInlinePayload);
 			}
 			bHasData = Resources.RootData.Num() > 0;
-			// The incoming FResources may carry live registration identity (CreateFromCopy from a
-			// registered cooked resource, e.g. the static-mesh converter) — reset it like tier A's ctor
-			// does, or InitResources would hand the streaming manager a stale RuntimeResourceID.
+			// CreateFromCopy of a registered cooked resource (e.g. the static-mesh converter) carries live
+			// registration identity; reset it or InitResources would hand over a stale RuntimeResourceID.
 			ClearRuntimeState();
 		}
 
 		FRealtimeMeshNaniteResources(const FRealtimeMeshNaniteResources& Other)
 			: Resources(Other.Resources)	// FResources copy carries bulk data with it
 			, Bounds(Other.Bounds)
-			, bIsInitialized(false)
+			, Registration(Other.Registration)
 			, bHasData(Other.bHasData)
 		{
-			// Copying a registered (initialized) instance is a lifetime bug — guard as tier A does.
-			check(!Other.bIsInitialized.load(std::memory_order_relaxed));
-			// Match tier A: a released-then-cloned instance must not inherit stale registration identity.
+			// A released-then-cloned instance must not inherit stale registration identity.
 			ClearRuntimeState();
 		}
 
 		FRealtimeMeshNaniteResources(FRealtimeMeshNaniteResources&& Other)
 			: Resources(MoveTemp(Other.Resources))
 			, Bounds(Other.Bounds)
-			, bIsInitialized(false)
+			, Registration(Other.Registration)
 			, bHasData(Other.bHasData)
 		{
-			check(!Other.bIsInitialized.load(std::memory_order_relaxed));
 			ClearRuntimeState();
 		}
 
 	public:
 		FRealtimeMeshNaniteResources()
-			: bIsInitialized(false)
 		{
 			ClearRuntimeState();
 		}
@@ -453,10 +364,24 @@ namespace RealtimeMesh
 
 		static FRealtimeMeshNaniteResourcesPtr Create(::Nanite::FResources&& InResources, TArray<uint8>&& InStreamingPagesData, const FBoxSphereBounds3f& InBounds)
 		{
+#if !RMC_NANITE_IN_MEMORY_STREAMING
+			// Registering them would lose more than detail: every page request fails, and on 5.5 and 5.6
+			// the streaming manager retries the failed page every frame, which stops page installs for
+			// every Nanite mesh in the scene.
+			if (InStreamingPagesData.Num() > 0)
+			{
+				UE_LOG(LogRealtimeMesh, Error,
+					TEXT("Nanite resources with streaming pages (%d bytes) can't be used in a non-editor build of a stock engine, which only reads streaming pages from disk. ")
+					TEXT("Build them with ENaniteResidency::FullyResident (BuildRealtimeNaniteMesh does this automatically). The resources were discarded."),
+					InStreamingPagesData.Num());
+				ensureMsgf(false, TEXT("Nanite resources with streaming pages were discarded: this build can't stream pages from memory"));
+				return nullptr;
+			}
+#endif
 			return FRealtimeMeshNaniteResourcesPtr(new FRealtimeMeshNaniteResources(MoveTemp(InResources), MoveTemp(InStreamingPagesData), InBounds));
 		}
 
-		// Simpler than tier A: copy the FResources whole (bulk data copies with it) — no bulk→TArray unpacking.
+		// Bulk data copies along with the FResources.
 		static FRealtimeMeshNaniteResourcesPtr CreateFromCopy(const ::Nanite::FResources& InResources, const FBoxSphereBounds3f& InBounds)
 		{
 			::Nanite::FResources ResourcesCopy = InResources;
@@ -473,109 +398,31 @@ namespace RealtimeMesh
 			return FRealtimeMeshNaniteResourcesPtr(new FRealtimeMeshNaniteResources(MoveTemp(*this)));
 		}
 
-		bool HasValidData() const { return bHasData; }		// NOT RootData.Num(): engine empties it post-upload
+		bool HasValidData() const { return bHasData; }		// not RootData.Num(): engine empties it post-upload
 
 		const FBoxSphereBounds3f& GetBounds() const { return Bounds; }
 
 		void InitResources(const UObject* OwningMesh)
 		{
-			check(IsValid(OwningMesh));
-			if (bIsInitialized.load(std::memory_order_relaxed))
-			{
-				return;
-			}
-
-			if (!HasValidData())
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Attempting to initialize Nanite resources with invalid data for mesh: %s"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-				return;
-			}
-
-			if (Resources.HierarchyNodes.IsEmpty())
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Missing hierarchy nodes for Nanite mesh: %s"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-				return;
-			}
-
-			if (Resources.NumClusters == 0)
-			{
-				UE_LOG(LogRealtimeMesh, Warning, TEXT("Nanite mesh has 0 clusters for mesh: %s - this may cause render issues"),
-					OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
-			}
-
-			Resources.InitResources(OwningMesh);
-			bIsInitialized.store(true, std::memory_order_relaxed);
-#if !UE_BUILD_SHIPPING
-			AuditOwnerName = OwningMesh ? OwningMesh->GetName() : FString(TEXT("NULL"));
-#endif
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite InitResources (register) for mesh: %s"),
-				OwningMesh ? *OwningMesh->GetName() : TEXT("NULL"));
+			Registration.Init(Resources, OwningMesh, HasValidData(), !Resources.HierarchyNodes.IsEmpty(),
+				[this, OwningMesh]() { Resources.InitResources(OwningMesh); });
 		}
 
 		bool ReleaseResources()
 		{
-			if (!bIsInitialized.load(std::memory_order_relaxed))
-			{
-				return false;
-			}
-#if !UE_BUILD_SHIPPING
-			const uint32 DiagRuntimeResourceID = Resources.RuntimeResourceID;
-#endif
-			const bool bResult = Resources.ReleaseResources();
-			bIsInitialized.store(false, std::memory_order_relaxed);
-#if !UE_BUILD_SHIPPING
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite ReleaseResources (unregister) for mesh: %s [RuntimeResourceID=%u]"),
-				*AuditOwnerName, DiagRuntimeResourceID);
-#else
-			UE_LOG(LogRealtimeMesh, Verbose, TEXT("Nanite ReleaseResources (unregister)"));
-#endif
-			return bResult;
+			return Registration.Release(Resources, [this]() { return Resources.ReleaseResources(); });
 		}
 
 		FRealtimeMeshNaniteEngineResources* GetNaniteProvider() { return &Resources; }
 		const FRealtimeMeshNaniteEngineResources* GetNaniteProvider() const { return &Resources; }
 
-		void ClearRuntimeState()
-		{
-			if (!ensure(!bIsInitialized.load(std::memory_order_relaxed)))
-			{
-				return;
-			}
-
-			static const ::Nanite::FResources NullResources;
-			Resources.RuntimeResourceID = NullResources.RuntimeResourceID;
-			Resources.HierarchyOffset = NullResources.HierarchyOffset;
-			Resources.RootPageIndex = NullResources.RootPageIndex;
-#if RMC_ENGINE_BELOW_5_8
-			// 5.8 removed FResources::ImposterIndex (Nanite imposters dropped); the proxy guards its reads
-			// the same way (RealtimeMeshNaniteProxy.cpp).
-			Resources.ImposterIndex = NullResources.ImposterIndex;
-#endif
-			Resources.NumHierarchyNodes = NullResources.NumHierarchyNodes;
-			Resources.NumResidentClusters = NullResources.NumResidentClusters;
-			Resources.PersistentHash = NullResources.PersistentHash;
-#if RMC_ENGINE_ABOVE_5_6
-			Resources.AssemblyTransformOffset = NullResources.AssemblyTransformOffset;
-			Resources.NumHierarchyDwords = NullResources.NumHierarchyDwords;
-#endif
-#if RMC_ENGINE_ABOVE_5_8
-			// 5.8 added the NumAssemblyTransforms runtime field alongside AssemblyTransformOffset. Reset it
-			// with the other runtime identity fields so a CreateFromCopy of a registered resource can't leave
-			// a stale count; RMC meshes carry no assembly transforms, so NullResources' 0 matches
-			// AssemblyTransforms.Num().
-			Resources.NumAssemblyTransforms = NullResources.NumAssemblyTransforms;
-#endif
-		}
+		void ClearRuntimeState() { Registration.ClearRuntimeState(Resources); }
 	};
 
 #else
-	// ============================================================================================
-	// Tier C — runtime Nanite unavailable (stock engine outside the validated GPU-layout window).
-	// ============================================================================================
-	// Same public API; everything degrades to null/no-op. ShouldUseNanite() and the builder entry points
-	// also gate on RMC_NANITE_AVAILABLE, so components fall back to the normal non-Nanite RMC path.
+	// Tier C: runtime Nanite unavailable (engine outside the validated GPU-layout window).
+	// Everything degrades to null/no-op; ShouldUseNanite() and the builders also gate on
+	// RMC_NANITE_AVAILABLE, so components fall back to the non-Nanite path.
 	struct FRealtimeMeshNaniteResources
 	{
 		friend struct FRealtimeMeshNaniteResourcesDeleter;
@@ -589,7 +436,7 @@ namespace RealtimeMesh
 			{
 				bLogged = true;
 				UE_LOG(LogRealtimeMesh, Warning,
-					TEXT("Runtime Nanite requires UE 5.7 or the provider engine fork; Nanite resources are unavailable on this engine."));
+					TEXT("Runtime Nanite isn't supported on this engine version; Nanite resources are unavailable."));
 			}
 		}
 
@@ -642,10 +489,9 @@ namespace RealtimeMesh
 		}
 	}
 
-	// Nanite resource-sharing: wrap a resources instance in a TSharedPtr carrying the custom deleter, so
-	// the last reference triggers ReleaseResources() + the RT-deferred delete. This lets a single live,
-	// registered instance be shared (refcount bump) across the game-thread master and every proxy version
-	// instead of being deep-cloned on each proxy recreate. Tier-agnostic (deleter + TSharedPtr conversion).
+	// Shared ownership with the custom deleter: the last reference triggers ReleaseResources() + an
+	// RT-deferred delete, so one registered instance is shared across the game thread and every proxy
+	// version instead of being deep-cloned per proxy recreate.
 	inline TSharedPtr<FRealtimeMeshNaniteResources> MakeShareableNaniteResources(FRealtimeMeshNaniteResourcesPtr&& InResources)
 	{
 		if (!InResources.IsValid())

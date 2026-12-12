@@ -7,9 +7,8 @@
 #include "RealtimeMeshExample_Procedural_Update.generated.h"
 
 /**
- * Creates a grid section once, then animates only its vertex positions every
- * frame with UpdateMeshSection — the PMC-parity partial-update path. Topology
- * (the triangle list) is set up once at create time and never re-sent.
+ * Creates a grid section once, then animates only its positions each frame with
+ * UpdateMeshSection. The triangle list is never re-sent.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Procedural_Update : public ARealtimeMeshExampleActor
@@ -28,7 +27,7 @@ protected:
 	virtual void Tick(float DeltaTime) override;
 
 private:
-	/** Fill Vertices with the grid positions for the given time (topology is fixed). */
+	/** Grid positions at the given time. */
 	void ComputeGridVertices(float Time, TArray<FVector>& OutVertices) const;
 
 	static constexpr int32 GridSize = 20;

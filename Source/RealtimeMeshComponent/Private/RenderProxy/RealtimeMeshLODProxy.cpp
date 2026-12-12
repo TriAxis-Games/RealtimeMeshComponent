@@ -2,7 +2,6 @@
 
 #include "RenderProxy/RealtimeMeshLODProxy.h"
 
-#include "Algo/IndexOf.h"
 #include "Data/RealtimeMeshShared.h"
 #include "Core/RealtimeMeshLODConfig.h"
 #include "RenderProxy/RealtimeMeshBufferSetProxy.h"
@@ -13,6 +12,9 @@ namespace RealtimeMesh
 	FRealtimeMeshLODProxy::FRealtimeMeshLODProxy(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshLODKey& InKey)
 		: Context(InContext)
 		  , Key(InKey)
+		  , BufferSetMap(MakeShared<FBufferSetMap>())
+		  , SectionMap(MakeShared<FSectionMap>())
+		  , RenderLists(MakeShared<const FRenderLists>())
 	{
 	}
 
@@ -24,49 +26,49 @@ namespace RealtimeMesh
 
 	TSharedRef<FRealtimeMeshLODProxy> FRealtimeMeshLODProxy::Clone() const
 	{
-		// Allocate via shared resources so subclasses get the correct concrete type.
-		// This is a SHALLOW clone — BufferSets and Sections arrays share TSharedRefs
-		// with the source. Individual children are COW'd on demand by
-		// FindMutableBufferSet / FindMutableSection. Touched-tracking sets are NOT
-		// carried across; the new workspace LOD starts with no pending mutations.
 		const TSharedRef<FRealtimeMeshLODProxy> Cloned = Context->CreateLODProxy(Key);
 		Cloned->Config = Config;
 		Cloned->DrawMask = DrawMask;
-#if RHI_RAYTRACING
-		Cloned->StaticRayTraceBufferSet = StaticRayTraceBufferSet;
-#endif
 		Cloned->BufferSets = BufferSets;
 		Cloned->BufferSetMap = BufferSetMap;
 		Cloned->Sections = Sections;
 		Cloned->SectionMap = SectionMap;
-		Cloned->ActiveSectionIndicesByBufferSet = ActiveSectionIndicesByBufferSet;
-		Cloned->AllRenderEntries = AllRenderEntries;
-		Cloned->StaticRenderEntries = StaticRenderEntries;
-		Cloned->DynamicRenderEntries = DynamicRenderEntries;
-		Cloned->RayTracingRenderEntries = RayTracingRenderEntries;
-		Cloned->RayTracingBufferSetIndices = RayTracingBufferSetIndices;
-		Cloned->ActiveBufferSetIndices = ActiveBufferSetIndices;
+		Cloned->RenderLists = RenderLists;
 		return Cloned;
+	}
+
+	FRealtimeMeshLODProxy::FBufferSetMap& FRealtimeMeshLODProxy::MutableBufferSetMap()
+	{
+		if (!BufferSetMap.IsUnique())
+		{
+			BufferSetMap = MakeShared<FBufferSetMap>(*BufferSetMap);
+		}
+		return *BufferSetMap;
+	}
+
+	FRealtimeMeshLODProxy::FSectionMap& FRealtimeMeshLODProxy::MutableSectionMap()
+	{
+		if (!SectionMap.IsUnique())
+		{
+			SectionMap = MakeShared<FSectionMap>(*SectionMap);
+		}
+		return *SectionMap;
 	}
 
 	FRealtimeMeshBufferSetProxy* FRealtimeMeshLODProxy::FindMutableBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey)
 	{
-		const uint32* IndexPtr = BufferSetMap.Find(BufferSetKey);
+		const uint32* IndexPtr = BufferSetMap->Find(BufferSetKey);
 		if (!IndexPtr)
 		{
 			return nullptr;
 		}
 		const int32 Index = static_cast<int32>(*IndexPtr);
 		TCowPtr<FRealtimeMeshBufferSetProxy>& Slot = BufferSets[Index];
-		// TCowPtr::Write() clones via FRealtimeMeshBufferSetProxy::Clone() if the
-		// underlying TSharedPtr is shared with anyone else (typically a published
-		// snapshot). Slot rebinds to the clone in place.
 		const bool bWasShared = !Slot.IsUnique();
 		FRealtimeMeshBufferSetProxy& BS = Slot.Write();
 		if (bWasShared)
 		{
-			// The clone needs its ParentLOD wired to this LOD so its forwarding
-			// methods resolve against our section storage.
+			// Point the copy's section forwarders at this LOD.
 			BS.SetParentLOD(StaticCastSharedRef<FRealtimeMeshLODProxy>(AsShared()));
 		}
 		TouchedBufferSetIndices.Add(Index);
@@ -75,7 +77,7 @@ namespace RealtimeMesh
 
 	FRealtimeMeshBufferSetProxy* FRealtimeMeshLODProxy::FindUniqueBufferSetForInPlace(const FRealtimeMeshBufferSetKey& BufferSetKey)
 	{
-		const uint32* IndexPtr = BufferSetMap.Find(BufferSetKey);
+		const uint32* IndexPtr = BufferSetMap->Find(BufferSetKey);
 		if (!IndexPtr)
 		{
 			return nullptr;
@@ -83,23 +85,20 @@ namespace RealtimeMesh
 
 		TCowPtr<FRealtimeMeshBufferSetProxy>& Slot = BufferSets[static_cast<int32>(*IndexPtr)];
 
-		// Shared with a published snapshot → an in-place write would corrupt that view.
-		// Bail so the caller takes the reallocating clone+publish path instead.
+		// Shared with a published snapshot: an in-place write would corrupt it.
 		if (!Slot.IsUnique())
 		{
 			return nullptr;
 		}
 
-		// Unique: return the existing object without ever cloning (GetUniqueUnchecked, not
-		// Write(), so a concurrent GT holder appearing after IsUnique() can't cause a
-		// clone-and-rebind of this published slot), and we deliberately skip the
-		// touched-marking (an in-place update needs no UpdateCachedState).
+		// GetUniqueUnchecked, not Write(): a game-thread reference appearing after IsUnique() must not
+		// trigger a copy-and-rebind. Not marked touched; in-place updates need no UpdateCachedState.
 		return Slot.GetUniqueUnchecked();
 	}
 
 	FRealtimeMeshSectionProxy* FRealtimeMeshLODProxy::FindMutableSection(const FRealtimeMeshSectionKey& SectionKey)
 	{
-		const uint32* IndexPtr = SectionMap.Find(SectionKey);
+		const uint32* IndexPtr = SectionMap->Find(SectionKey);
 		if (!IndexPtr)
 		{
 			return nullptr;
@@ -108,13 +107,8 @@ namespace RealtimeMesh
 		TCowPtr<FRealtimeMeshSectionProxy>& Slot = Sections[Index];
 		FRealtimeMeshSectionProxy& Section = Slot.Write();
 		TouchedSectionIndices.Add(Index);
-		// Mutating a section marks its buffer set touched so UpdateCachedState re-evaluates it.
-		// This does NOT by itself reallocate the vertex factory: BS::UpdateCachedState reinitializes
-		// the VF only when bVertexFactoryDirty (a stream buffer object was replaced) or a section's
-		// stream range actually changed — a pure config-only edit (visibility, material) leaves the
-		// VF untouched and allocates nothing. The re-evaluation's real remaining cost is the
-		// ray-tracing BLAS refresh in UpdateCachedState step 4, which is itself gated by the
-		// PROXY-F11 build-signature compare, so a config/material-only touch rebuilds nothing.
+		// Re-evaluate the owning buffer set. Cheap for config-only edits: the vertex factory is only
+		// rebuilt when streams change, and the BLAS only when its build signature changes.
 		const int32 BufferSetArrayIdx = BufferSetSlotToArrayIndex(Section.GetBufferSetIndex());
 		if (BufferSetArrayIdx != INDEX_NONE)
 		{
@@ -127,7 +121,7 @@ namespace RealtimeMesh
 	{
 		check(BufferSetKey.IsPartOf(Key));
 
-		if (const uint32* Index = BufferSetMap.Find(BufferSetKey))
+		if (const uint32* Index = BufferSetMap->Find(BufferSetKey))
 		{
 			return BufferSets[*Index].ToSharedPtrConst();
 		}
@@ -136,7 +130,7 @@ namespace RealtimeMesh
 
 	FRealtimeMeshSectionProxyConstPtr FRealtimeMeshLODProxy::GetSection(const FRealtimeMeshSectionKey& SectionKey) const
 	{
-		if (const uint32* Index = SectionMap.Find(SectionKey))
+		if (const uint32* Index = SectionMap->Find(SectionKey))
 		{
 			return Sections[*Index].ToSharedPtrConst();
 		}
@@ -145,6 +139,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLODProxy::UpdateConfig(const FRealtimeMeshLODConfig& NewConfig)
 	{
+		bLayoutChanged |= !(Config == NewConfig);
 		Config = NewConfig;
 	}
 
@@ -154,13 +149,14 @@ namespace RealtimeMesh
 
 		check(BufferSetKey.IsPartOf(Key));
 
-		if (!BufferSetMap.Contains(BufferSetKey))
+		if (!BufferSetMap->Contains(BufferSetKey))
 		{
-			const TSharedRef<FRealtimeMeshBufferSetProxy> NewSG = Context->CreateSectionGroupProxy(BufferSetKey);
+			const TSharedRef<FRealtimeMeshBufferSetProxy> NewSG = Context->CreateBufferSetProxy(BufferSetKey);
 			NewSG->SetParentLOD(StaticCastSharedRef<FRealtimeMeshLODProxy>(AsShared()));
 			const int32 BufferSetArrayIdx = BufferSets.Add(TCowPtr<FRealtimeMeshBufferSetProxy>(NewSG));
-			BufferSetMap.Add(BufferSetKey, BufferSetArrayIdx);
+			MutableBufferSetMap().Add(BufferSetKey, BufferSetArrayIdx);
 			TouchedBufferSetIndices.Add(BufferSetArrayIdx);
+			bLayoutChanged = true;
 		}
 	}
 
@@ -170,22 +166,14 @@ namespace RealtimeMesh
 
 		check(BufferSetKey.IsPartOf(Key));
 
-		// Deferred compaction (see CompactPendingRemovals): drop the map entry now so
-		// lookups fail correctly and tombstone the slot; the array is compacted and the
-		// map rebuilt once in UpdateCachedState. Leaving the slot in place keeps every
-		// other index — and the maps — valid for the rest of the batch, so batched
-		// removals no longer pay an O(count) map rebuild per removal.
-		if (const uint32* IndexPtr = BufferSetMap.Find(BufferSetKey))
+		// Tombstone now, compact in UpdateCachedState (CompactPendingRemovals) so other indices stay valid.
+		if (const uint32* IndexPtr = BufferSetMap->Find(BufferSetKey))
 		{
 			PendingRemovedBufferSetIndices.Add(static_cast<int32>(*IndexPtr));
-			BufferSetMap.Remove(BufferSetKey);
+			MutableBufferSetMap().Remove(BufferSetKey);
 		}
 
-		// Also tombstone any sections that belonged to that group — they would now be
-		// orphans referencing a missing buffer set. Single pass, no per-removal shift.
-		// Match on the runtime buffer-set binding, not key ancestry: sections can be
-		// rebound via SetBufferSet, so their key may no longer reflect which buffer set
-		// they actually reference.
+		// Also drop sections bound to it. Match on the current binding, not the key: sections can be rebound.
 		for (int32 Index = 0; Index < Sections.Num(); ++Index)
 		{
 			if (PendingRemovedSectionIndices.Contains(Index))
@@ -194,11 +182,10 @@ namespace RealtimeMesh
 			}
 			if (Sections[Index]->GetBufferSetIndex() == BufferSetKey.Index())
 			{
-				SectionMap.Remove(Sections[Index]->GetKey());
+				MutableSectionMap().Remove(Sections[Index]->GetKey());
 				PendingRemovedSectionIndices.Add(Index);
 			}
 		}
-		ActiveSectionIndicesByBufferSet.Remove(BufferSetKey);
 	}
 
 	void FRealtimeMeshLODProxy::CreateSectionIfNotExists(const FRealtimeMeshSectionKey& SectionKey, int32 BufferSetIndex)
@@ -208,7 +195,8 @@ namespace RealtimeMesh
 		check(SectionKey.LOD() == Key);
 
 		int32 SectionIndex = INDEX_NONE;
-		if (!SectionMap.Contains(SectionKey))
+		bLayoutChanged = true;
+		if (!SectionMap->Contains(SectionKey))
 		{
 			const TSharedRef<FRealtimeMeshSectionProxy> NewSection = Context->CreateSectionProxy(SectionKey);
 			if (BufferSetIndex != INDEX_NONE)
@@ -216,14 +204,18 @@ namespace RealtimeMesh
 				NewSection->SetBufferSetIndex(BufferSetIndex);
 			}
 			SectionIndex = Sections.Add(TCowPtr<FRealtimeMeshSectionProxy>(NewSection));
-			SectionMap.Add(SectionKey, SectionIndex);
+			MutableSectionMap().Add(SectionKey, SectionIndex);
 		}
 		else
 		{
-			SectionIndex = SectionMap[SectionKey];
-			// TCowPtr::Write() clones if the section is shared with a snapshot,
-			// so Reset / SetBufferSetIndex don't leak into the snapshot.
+			SectionIndex = (*SectionMap)[SectionKey];
 			FRealtimeMeshSectionProxy& Section = Sections[SectionIndex].Write();
+			// The buffer set it leaves loses it from its active sections.
+			const int32 PreviousBufferSetArrayIdx = BufferSetSlotToArrayIndex(Section.GetBufferSetIndex());
+			if (PreviousBufferSetArrayIdx != INDEX_NONE)
+			{
+				TouchedBufferSetIndices.Add(PreviousBufferSetArrayIdx);
+			}
 			Section.Reset();
 			if (BufferSetIndex != INDEX_NONE)
 			{
@@ -231,10 +223,7 @@ namespace RealtimeMesh
 			}
 		}
 		TouchedSectionIndices.Add(SectionIndex);
-		// Adding a section also changes its buffer set's active-section bucket,
-		// so the BS needs a re-evaluation. BufferSetIndex here is the BS's slot
-		// index (from BS.Key.Index()); resolve through BufferSetMap to get
-		// the array index that TouchedBufferSetIndices uses.
+		// The buffer set's active sections changed. BufferSetIndex is a slot index; touched sets use array indices.
 		const int32 BufferSetArrayIdx = BufferSetSlotToArrayIndex(BufferSetIndex);
 		if (BufferSetArrayIdx != INDEX_NONE)
 		{
@@ -246,15 +235,13 @@ namespace RealtimeMesh
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshLODProxy::RemoveSection);
 
-		const uint32* IndexPtr = SectionMap.Find(SectionKey);
+		const uint32* IndexPtr = SectionMap->Find(SectionKey);
 		if (!IndexPtr)
 		{
 			return;
 		}
 		const int32 SectionIndex = static_cast<int32>(*IndexPtr);
 
-		// Mark the section's buffer set touched before we drop the section, so
-		// the BS's active-section bucket gets recomputed.
 		if (Sections.IsValidIndex(SectionIndex))
 		{
 			const int32 BufferSetArrayIdx = BufferSetSlotToArrayIndex(Sections[SectionIndex]->GetBufferSetIndex());
@@ -264,26 +251,15 @@ namespace RealtimeMesh
 			}
 		}
 
-		// Deferred compaction (see CompactPendingRemovals): drop the map entry now,
-		// tombstone the slot, and compact + rebuild the map once in UpdateCachedState.
-		// Batched removals thus cost a single O(sections) rebuild instead of one per removal.
-		SectionMap.Remove(SectionKey);
+		// Tombstone now, compact in UpdateCachedState (CompactPendingRemovals).
+		MutableSectionMap().Remove(SectionKey);
 		PendingRemovedSectionIndices.Add(SectionIndex);
 	}
 
 #if RHI_RAYTRACING
 	FRayTracingGeometry* FRealtimeMeshLODProxy::GetStaticRayTracingGeometry() const
 	{
-		if (!BufferSets.IsValidIndex(StaticRayTraceBufferSet))
-		{
-			return nullptr;
-		}
-		// The engine ray-tracing path takes a mutable FRayTracingGeometry* (BVH
-		// build/update operations are non-const). The underlying TSharedPtr is the
-		// same across snapshot and workspace; mutation here is shared, but engine
-		// BVH ops are idempotent rebuilds from the initializer.
-		const FRayTracingGeometry* ConstGeom = BufferSets[StaticRayTraceBufferSet]->GetRayTracingGeometry();
-		return const_cast<FRayTracingGeometry*>(ConstGeom);
+		return nullptr;
 	}
 #endif
 
@@ -291,22 +267,48 @@ namespace RealtimeMesh
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshLODProxy::UpdateCachedState);
 
-		// Compact any sections / buffer sets removed this batch (deferred by
-		// RemoveSection / RemoveBufferSet) before the passes below walk the arrays.
+		// The render lists are built again only when the slots or a draw mask changed; a change to one buffer set's
+		// streams or a section's material leaves them as they are, so a publish costs O(touched), not O(slots).
+		bool bRebuildLists = bLayoutChanged || PendingRemovedBufferSetIndices.Num() > 0 || PendingRemovedSectionIndices.Num() > 0;
 		CompactPendingRemovals();
 
-		// Step 1: touched buffer sets handle their own VertexFactory + ray-tracing
-		// geometry rebuilds. Untouched BSs are still shared with snapshots from
-		// prior batches — their state is correct from when they were last touched.
-		//
-		// A touched BS may have arrived here in two ways: explicitly COW'd by
-		// FindMutableBufferSet (which already wired ParentLOD), or touched via a
-		// section mutation that ran FindMutableSection (which marks the BS touched
-		// but does NOT COW the BS itself). In the latter case Write() below is the
-		// first time the BS gets cloned this batch — and BS::Clone leaves
-		// ParentLOD null because it doesn't know which LOD will own the clone.
-		// We're that owning LOD, so wire it up here so the BS's section forwarders
-		// (GetSection etc.) resolve against our section storage once published.
+		// Only touched children can have been rebound or reset this batch. A rebound section's new buffer set gains it.
+		for (const int32 SectionIndex : TouchedSectionIndices)
+		{
+			if (Sections.IsValidIndex(SectionIndex) && Sections[SectionIndex]->HasLayoutChanged())
+			{
+				bRebuildLists = true;
+				const int32 BufferSetArrayIdx = BufferSetSlotToArrayIndex(Sections[SectionIndex]->GetBufferSetIndex());
+				if (BufferSetArrayIdx != INDEX_NONE)
+				{
+					TouchedBufferSetIndices.Add(BufferSetArrayIdx);
+				}
+			}
+		}
+		for (const int32 BSIndex : TouchedBufferSetIndices)
+		{
+			bRebuildLists |= BufferSets.IsValidIndex(BSIndex) && BufferSets[BSIndex]->HasLayoutChanged();
+		}
+
+		TSharedPtr<FRenderLists> NewLists;
+		if (bRebuildLists)
+		{
+			NewLists = MakeShared<FRenderLists>();
+			BuildSectionIndices(*NewLists);
+		}
+		const FRenderLists& SectionLists = NewLists.IsValid() ? *NewLists : *RenderLists;
+		auto StartNewLists = [this, &NewLists]()
+		{
+			if (!NewLists.IsValid())
+			{
+				NewLists = MakeShared<FRenderLists>();
+				NewLists->SectionIndicesByBufferSet = RenderLists->SectionIndicesByBufferSet;
+				NewLists->ActiveSectionIndicesByBufferSet = RenderLists->ActiveSectionIndicesByBufferSet;
+			}
+		};
+
+		// Step 1: update touched buffer sets. One touched only via FindMutableSection is copied for the
+		// first time here, and BufferSet::Clone leaves ParentLOD null, so wire it to this LOD.
 		for (const int32 BSIndex : TouchedBufferSetIndices)
 		{
 			if (!BufferSets.IsValidIndex(BSIndex))
@@ -323,67 +325,48 @@ namespace RealtimeMesh
 			BS.UpdateCachedState(RHICmdList);
 		}
 
-		// Step 2: build "effectively touched" section set = directly-touched sections
-		// plus every section whose buffer set was touched (a BS reinit may have
-		// invalidated its sections' stream-range validity, so they need a re-check).
-		// Section::BufferSetIndex is the BS's *slot index* (from its key) — resolve
-		// through BufferSetMap to the array index to compare against
-		// TouchedBufferSetIndices (which stores array indices).
+		// Step 2: update touched sections plus every section of a touched buffer set (a vertex factory
+		// reinit can change which stream ranges are valid).
 		TSet<int32> EffectivelyTouchedSections = TouchedSectionIndices;
-		if (TouchedBufferSetIndices.Num() > 0)
+		for (const int32 BSIndex : TouchedBufferSetIndices)
 		{
-			for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+			if (BufferSets.IsValidIndex(BSIndex))
 			{
-				const int32 BSArrayIdx = BufferSetSlotToArrayIndex(Sections[SectionIndex]->GetBufferSetIndex());
-				if (BSArrayIdx != INDEX_NONE && TouchedBufferSetIndices.Contains(BSArrayIdx))
+				if (const TArray<int32>* BucketSections = SectionLists.SectionIndicesByBufferSet.Find(BufferSets[BSIndex]->GetKey()))
 				{
-					EffectivelyTouchedSections.Add(SectionIndex);
+					EffectivelyTouchedSections.Append(*BucketSections);
 				}
 			}
 		}
+		bool bSectionMasksChanged = false;
 		for (const int32 SectionIndex : EffectivelyTouchedSections)
 		{
 			if (!Sections.IsValidIndex(SectionIndex))
 			{
 				continue;
 			}
-			// .Write() COWs if the section is still shared with a snapshot.
 			FRealtimeMeshSectionProxy& Section = Sections[SectionIndex].Write();
 			const int32 BufferSetArrayIdx = BufferSetSlotToArrayIndex(Section.GetBufferSetIndex());
 			if (BufferSetArrayIdx == INDEX_NONE)
 			{
 				continue;
 			}
-			// Section::UpdateCachedState only reads the BS's vertex factory; it doesn't
-			// mutate the BS — so passing the const view via Read() is fine.
-			Section.UpdateCachedState(const_cast<FRealtimeMeshBufferSetProxy&>(BufferSets[BufferSetArrayIdx].Read()));
+			const FRealtimeMeshDrawMask MaskBefore = Section.GetDrawMask();
+			Section.UpdateCachedState(BufferSets[BufferSetArrayIdx].Read());
+			bSectionMasksChanged |= Section.GetDrawMask() != MaskBefore;
 		}
 
-		// Step 3: rebuild ActiveSectionIndicesByBufferSet. Cheap (O(sections)) and
-		// guarantees correctness whether sections were rebound, removed, or just
-		// flipped visibility — no need to track partial invalidations. The bucket
-		// key is the BS's slot-index-based SGKey (matches how BufferSetMap is
-		// keyed and how the BS itself reports its own key).
-		ActiveSectionIndicesByBufferSet.Reset();
-		for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+		// Step 3: which sections of each buffer set render, now that the touched sections have their draw masks.
+		if (bRebuildLists || bSectionMasksChanged)
 		{
-			const FRealtimeMeshSectionProxy& Section = Sections[SectionIndex].Read();
-			if (!Section.GetDrawMask().ShouldRender())
-			{
-				continue;
-			}
-			const FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::Create(Key, Section.GetBufferSetIndex());
-			if (!BufferSetMap.Contains(BufferSetKey))
-			{
-				continue;
-			}
-			ActiveSectionIndicesByBufferSet.FindOrAdd(BufferSetKey).Add(SectionIndex);
+			StartNewLists();
+			BuildActiveSectionIndices(*NewLists);
+			bRebuildLists = true;
 		}
+		const FRenderLists& ActiveLists = NewLists.IsValid() ? *NewLists : *RenderLists;
 
-		// Step 4: each touched buffer set folds its (potentially new) active-section
-		// bucket into its DrawMask and rebuilds ray-tracing geometry. Untouched BSs
-		// keep their previous DrawMask — by construction nothing in their bucket
-		// changed.
+		// Step 4: touched buffer sets refresh their draw mask and ray-tracing geometry from their active sections.
+		bool bBufferSetMasksChanged = false;
 		for (const int32 BSIndex : TouchedBufferSetIndices)
 		{
 			if (!BufferSets.IsValidIndex(BSIndex))
@@ -391,59 +374,73 @@ namespace RealtimeMesh
 				continue;
 			}
 			FRealtimeMeshBufferSetProxy& BufferSet = BufferSets[BSIndex].Write();
-			const TArray<int32>* Bucket = ActiveSectionIndicesByBufferSet.Find(BufferSet.GetKey());
+			const TArray<int32>* Bucket = ActiveLists.ActiveSectionIndicesByBufferSet.Find(BufferSet.GetKey());
 			static const TArray<int32> EmptyBucket;
+			const FRealtimeMeshDrawMask MaskBefore = BufferSet.GetDrawMask();
 			BufferSet.SetDrawMaskFromActiveSections(RHICmdList, Bucket ? *Bucket : EmptyBucket, Sections);
+			bBufferSetMasksChanged |= BufferSet.GetDrawMask() != MaskBefore;
 		}
+		bRebuildLists |= bBufferSetMasksChanged;
 
-		// Step 4b: aggregate group draw masks into the LOD draw mask and ray-tracing flags.
-		// Read-only walk of every BS.
-		DrawMask = FRealtimeMeshDrawMask();
-		if (Config.bIsVisible && Config.ScreenSize >= 0)
+		if (bRebuildLists)
 		{
-			uint32 RayTracingRelevantBufferSetCount = 0;
-
-			for (const TCowPtr<FRealtimeMeshBufferSetProxy>& BufferSetSlot : BufferSets)
+			// Step 4b: aggregate every buffer set's draw mask into the LOD's.
+			DrawMask = FRealtimeMeshDrawMask();
+			if (Config.bIsVisible && Config.ScreenSize >= 0)
 			{
-				const auto BufferSetDrawMask = BufferSetSlot->GetDrawMask();
-				DrawMask |= BufferSetDrawMask;
-
-				if (BufferSetDrawMask.ShouldRenderInRayTracing())
+				for (const TCowPtr<FRealtimeMeshBufferSetProxy>& BufferSetSlot : BufferSets)
 				{
-					RayTracingRelevantBufferSetCount++;
+					DrawMask |= BufferSetSlot->GetDrawMask();
 				}
 			}
 
-			if (RayTracingRelevantBufferSetCount > 1 || DrawMask.IsSet(ERealtimeMeshDrawMask::DrawDynamic))
+			// Step 5: build the flat render lists.
+			StartNewLists();
+			BuildRenderEntries(*NewLists);
+			RenderLists = NewLists.ToSharedRef();
+		}
+
+		TouchedBufferSetIndices.Reset();
+		TouchedSectionIndices.Reset();
+		bLayoutChanged = false;
+	}
+
+	void FRealtimeMeshLODProxy::BuildSectionIndices(FRenderLists& Lists) const
+	{
+		Lists.SectionIndicesByBufferSet.Reset();
+		for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+		{
+			const FRealtimeMeshBufferSetKey BufferSetKey = FRealtimeMeshBufferSetKey::Create(Key, Sections[SectionIndex]->GetBufferSetIndex());
+			if (BufferSetMap->Contains(BufferSetKey))
 			{
-				DrawMask.SetFlag(ERealtimeMeshDrawMask::DynamicRayTracing);
+				Lists.SectionIndicesByBufferSet.FindOrAdd(BufferSetKey).Add(SectionIndex);
 			}
 		}
+	}
 
-#if RHI_RAYTRACING
-		if (DrawMask.CanRenderInStaticRayTracing())
+	void FRealtimeMeshLODProxy::BuildActiveSectionIndices(FRenderLists& Lists) const
+	{
+		Lists.ActiveSectionIndicesByBufferSet.Reset();
+		for (const TPair<FRealtimeMeshBufferSetKey, TArray<int32>>& Bucket : Lists.SectionIndicesByBufferSet)
 		{
-			StaticRayTraceBufferSet = Algo::IndexOfByPredicate(BufferSets, [](const TCowPtr<FRealtimeMeshBufferSetProxy>& Slot)
+			for (const int32 SectionIndex : Bucket.Value)
 			{
-				return Slot->GetDrawMask().CanRenderInStaticRayTracing();
-			});
+				if (Sections[SectionIndex]->GetDrawMask().ShouldRender())
+				{
+					Lists.ActiveSectionIndicesByBufferSet.FindOrAdd(Bucket.Key).Add(SectionIndex);
+				}
+			}
 		}
-		else
-		{
-			StaticRayTraceBufferSet = INDEX_NONE;
-		}
-#endif
+	}
 
-		// Step 5: precompute flat (buffer set, section) lists for the various render
-		// paths. Scene proxies walk these directly instead of doing nested mask
-		// iteration. Bucketed sections per BS already live in
-		// ActiveSectionIndicesByBufferSet, so this is just a fan-out per draw category.
-		AllRenderEntries.Reset();
-		StaticRenderEntries.Reset();
-		DynamicRenderEntries.Reset();
-		RayTracingRenderEntries.Reset();
-		RayTracingBufferSetIndices.Reset();
-		ActiveBufferSetIndices.Reset();
+	void FRealtimeMeshLODProxy::BuildRenderEntries(FRenderLists& Lists) const
+	{
+		Lists.AllRenderEntries.Reset();
+		Lists.StaticRenderEntries.Reset();
+		Lists.DynamicRenderEntries.Reset();
+		Lists.RayTracingRenderEntries.Reset();
+		Lists.RayTracingBufferSetIndices.Reset();
+		Lists.ActiveBufferSetIndices.Reset();
 
 		for (int32 BufferSetIndex = 0; BufferSetIndex < BufferSets.Num(); ++BufferSetIndex)
 		{
@@ -454,76 +451,68 @@ namespace RealtimeMesh
 				continue;
 			}
 
-			const TArray<int32>* SectionIndices = ActiveSectionIndicesByBufferSet.Find(BufferSet->GetKey());
+			const TArray<int32>* SectionIndices = Lists.ActiveSectionIndicesByBufferSet.Find(BufferSet->GetKey());
 			if (!SectionIndices || SectionIndices->Num() == 0)
 			{
 				continue;
 			}
 
-			ActiveBufferSetIndices.Add(BufferSetIndex);
+			Lists.ActiveBufferSetIndices.Add(BufferSetIndex);
 
-			const bool bRendersStatic = BufferSetMask.ShouldRenderStaticPath();
-			const bool bRendersDynamic = BufferSetMask.ShouldRenderDynamicPath();
+			const bool bRendersStatic = BufferSetMask.DrawsStaticBatches();
+			const bool bRendersDynamic = BufferSetMask.DrawsDynamicBatches();
 			const bool bRendersRayTracing = BufferSetMask.ShouldRenderInRayTracing();
 
 			bool bRayTracingRecorded = false;
 			for (int32 SectionIndex : *SectionIndices)
 			{
 				const FRealtimeMeshRenderEntry Entry{ BufferSetIndex, SectionIndex };
-				AllRenderEntries.Add(Entry);
+				Lists.AllRenderEntries.Add(Entry);
 				if (bRendersStatic)
 				{
-					StaticRenderEntries.Add(Entry);
+					Lists.StaticRenderEntries.Add(Entry);
 				}
 				if (bRendersDynamic)
 				{
-					DynamicRenderEntries.Add(Entry);
+					Lists.DynamicRenderEntries.Add(Entry);
 				}
 				if (bRendersRayTracing && Sections[SectionIndex]->GetDrawMask().ShouldRenderMainPass())
 				{
-					RayTracingRenderEntries.Add(Entry);
+					Lists.RayTracingRenderEntries.Add(Entry);
 					if (!bRayTracingRecorded)
 					{
-						RayTracingBufferSetIndices.Add(BufferSetIndex);
+						Lists.RayTracingBufferSetIndices.Add(BufferSetIndex);
 						bRayTracingRecorded = true;
 					}
 				}
 			}
 		}
-
-		// Touched-tracking is consumed by this pass — clear so the next batch starts
-		// fresh. (BuildAndPublishSnapshot doesn't carry these into the snapshot; they
-		// only matter for the workspace's incremental update pipeline.)
-		TouchedBufferSetIndices.Reset();
-		TouchedSectionIndices.Reset();
 	}
 
 	void FRealtimeMeshLODProxy::RebuildBufferSetMap()
 	{
-		BufferSetMap.Empty(BufferSets.Num());
+		BufferSetMap = MakeShared<FBufferSetMap>();
+		BufferSetMap->Reserve(BufferSets.Num());
 		for (auto It = BufferSets.CreateIterator(); It; ++It)
 		{
-			// TCowPtr::operator-> returns const T*, GetKey() is const — read-only walk.
-			BufferSetMap.Add(It->Get()->GetKey(), It.GetIndex());
+			BufferSetMap->Add(It->Get()->GetKey(), It.GetIndex());
 		}
 	}
 
 	void FRealtimeMeshLODProxy::RebuildSectionMap()
 	{
-		SectionMap.Empty(Sections.Num());
+		SectionMap = MakeShared<FSectionMap>();
+		SectionMap->Reserve(Sections.Num());
 		for (auto It = Sections.CreateIterator(); It; ++It)
 		{
-			SectionMap.Add(It->Get()->GetKey(), It.GetIndex());
+			SectionMap->Add(It->Get()->GetKey(), It.GetIndex());
 		}
 	}
 
 	namespace
 	{
-		// DUP-006: single-pass stable compaction of tombstoned slots + touched-index
-		// remap, shared by the buffer-set and section passes of CompactPendingRemovals.
-		// The touched set stores array indices, so it is remapped to the post-compaction
-		// indices (dropping any that were removed). RebuildMap is invoked (only when work
-		// was done) at the same point the original inline blocks rebuilt their map.
+		// Stable compaction of tombstoned slots; remaps the touched indices and calls RebuildMap only if
+		// anything was removed.
 		template <typename ElementType, typename RebuildMapFuncType>
 		void CompactTombstonedSlots(TArray<ElementType>& Slots, TSet<int32>& PendingRemovedIndices,
 			TSet<int32>& TouchedIndices, RebuildMapFuncType&& RebuildMap)
@@ -570,13 +559,10 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLODProxy::CompactPendingRemovals()
 	{
-		// Buffer sets: stable compaction of the tombstoned slots, then one map rebuild.
 		CompactTombstonedSlots(BufferSets, PendingRemovedBufferSetIndices, TouchedBufferSetIndices,
 			[this]() { RebuildBufferSetMap(); });
 
-		// Sections: same compaction + remap. Independent of the buffer-set pass above —
-		// section slots hold their owning BS's slot index (not an array index), so
-		// buffer-set compaction does not disturb them.
+		// Sections store buffer set slot indices, not array indices, so the pass above doesn't affect them.
 		CompactTombstonedSlots(Sections, PendingRemovedSectionIndices, TouchedSectionIndices,
 			[this]() { RebuildSectionMap(); });
 	}
@@ -585,32 +571,21 @@ namespace RealtimeMesh
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshLODProxy::Reset);
 
-		// Sections are about to be dropped entirely — no need to call Reset() on each
-		// when the TSharedPtr destruction (via FRealtimeMeshRenderResourceDeleter) will
-		// release any RHI state anyway. Skipping the per-section Reset also avoids a
-		// gratuitous COW when the LOD is part of a snapshot being torn down.
+		// No per-section Reset: destruction releases their state, and Reset would force a needless copy
+		// of sections shared with a snapshot.
 		Sections.Empty();
-		SectionMap.Empty();
-		ActiveSectionIndicesByBufferSet.Empty();
-		AllRenderEntries.Empty();
-		StaticRenderEntries.Empty();
-		DynamicRenderEntries.Empty();
-		RayTracingRenderEntries.Empty();
-		RayTracingBufferSetIndices.Empty();
-		ActiveBufferSetIndices.Empty();
+		SectionMap = MakeShared<FSectionMap>();
+		RenderLists = MakeShared<const FRenderLists>();
 		TouchedBufferSetIndices.Reset();
 		TouchedSectionIndices.Reset();
 		PendingRemovedSectionIndices.Reset();
 		PendingRemovedBufferSetIndices.Reset();
+		bLayoutChanged = false;
 
 		BufferSets.Empty();
-		BufferSetMap.Empty();
+		BufferSetMap = MakeShared<FBufferSetMap>();
 
 		Config = FRealtimeMeshLODConfig();
 		DrawMask = FRealtimeMeshDrawMask();
-
-#if RHI_RAYTRACING
-		StaticRayTraceBufferSet = INDEX_NONE;
-#endif
 	}
 }

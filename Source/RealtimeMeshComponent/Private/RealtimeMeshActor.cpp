@@ -30,15 +30,15 @@ URealtimeMeshLocalBuilder* ARealtimeMeshActor::MakeMeshBuilder(ERealtimeMeshSimp
 
 void ARealtimeMeshActor::BeginPlay()
 {
-	// Replication is opt-in: respect the configured/archetype bReplicates value rather than
-	// forcing every RealtimeMesh actor into the replication graph. Only wire up the remote
-	// role and physics replication mode when the user actually enabled replication.
+	// Replication is opt-in via bReplicates.
 	if (bReplicates && GetLocalRole() == ROLE_Authority)
 	{
 		SetRemoteRoleForBackwardsCompat(ROLE_SimulatedProxy);
 		SetReplicates(true);
 
-		if (RealtimeMeshComponent && RealtimeMeshComponent->BodyInstance.bSimulatePhysics)
+		// Resimulation is only the fallback: a mode chosen on the actor wins.
+		if (RealtimeMeshComponent && RealtimeMeshComponent->BodyInstance.bSimulatePhysics
+			&& GetPhysicsReplicationMode() == EPhysicsReplicationMode::Default)
 		{
 			SetPhysicsReplicationMode(EPhysicsReplicationMode::Resimulation);
 		}
@@ -61,11 +61,8 @@ ARealtimeMeshActor::ARealtimeMeshActor()
 
 ARealtimeMeshActor::~ARealtimeMeshActor()
 {
-	// Deliberately do NOT unregister here. Walking the outer chain (GetWorld()->GetSubsystem)
-	// during GC teardown is UB because the outers may already be destructed. Unregistration is
-	// handled by Destroyed() (and PostUnregisterAllComponents on level disassociation, plus
-	// PostEditUndo in-editor) while the actor is still live, and the subsystem prunes stale
-	// weak pointers on tick (API-H3), so a destructor-time unregister is unnecessary.
+	// Don't unregister here: the outer chain may already be destroyed during GC. Destroyed() and
+	// friends unregister while live, and the subsystem prunes stale weak pointers.
 }
 
 
@@ -123,9 +120,7 @@ void ARealtimeMeshActor::PostEditUndo()
 {
 	Super::PostEditUndo();
 
-	// There is no direct signal that an Actor is being created or destroyed due to undo/redo.
-	// Currently (5.1) the checks below will tell us if the undo/redo has destroyed the
-	// Actor, and we assume otherwise it was created
+	// No direct signal for undo/redo creating or destroying an actor; assume created unless destroyed.
 
 	if (IsActorBeingDestroyed() || !IsValid(this)) // equivalent to AActor::IsPendingKillPending()
 	{
@@ -142,7 +137,7 @@ void ARealtimeMeshActor::PostEditUndo()
 
 void ARealtimeMeshActor::RegisterWithGenerationManager()
 {
-	// Ignore generation on CDO, or if we duplicated to PIE from editor
+	// Ignore generation on the CDO.
 	if (HasAnyFlags(RF_ClassDefaultObject))
 	{
 		return;
@@ -180,10 +175,6 @@ void ARealtimeMeshActor::MarkGeneratedMeshRebuildPending()
 {
 	bGeneratedMeshRebuildPending = true;
 
-	// Place the actor on the subsystem's per-frame pending list so it (and only actors with pending
-	// work) get visited by Tick. Only queue actors that are actually registered with the generation
-	// manager, keeping registration the single gate for participation. Non-deferred actors are
-	// dropped again by the subsystem after the first visit since WantsGeneratedMeshRebuild() is false.
 	if (bIsRegisteredWithGenerationManager)
 	{
 		if (URealtimeMeshSubsystem* Subsystem = URealtimeMeshSubsystem::GetInstance(GetWorld()))
@@ -191,8 +182,24 @@ void ARealtimeMeshActor::MarkGeneratedMeshRebuildPending()
 			Subsystem->MarkActorRebuildPending(this);
 		}
 	}
+	else
+	{
+		// Actors loaded with a map run PostLoad before the world creates its subsystems, so they
+		// register here, on their first rebuild request. Registering queues the pending rebuild.
+		RegisterWithGenerationManager();
+	}
 }
 
+
+void ARealtimeMeshActor::SetFrozen(bool bNewFrozen)
+{
+	bFrozen = bNewFrozen;
+	// Frozen actors leave the subsystem's queue; bring back one whose rebuild waited.
+	if (!bFrozen && bGeneratedMeshRebuildPending)
+	{
+		MarkGeneratedMeshRebuildPending();
+	}
+}
 
 void ARealtimeMeshActor::ExecuteRebuildGeneratedMeshIfPending()
 {
@@ -203,6 +210,9 @@ void ARealtimeMeshActor::ExecuteRebuildGeneratedMeshIfPending()
 		return;
 	}
 
+	// Cleared first, so a rebuild requested from inside OnGenerateMesh runs on the next tick.
+	bGeneratedMeshRebuildPending = false;
+
 	if (bResetOnRebuild)
 	{
 		RealtimeMeshComponent->SetRealtimeMesh(nullptr);
@@ -211,8 +221,6 @@ void ARealtimeMeshActor::ExecuteRebuildGeneratedMeshIfPending()
 	FEditorScriptExecutionGuard Guard;
 
 	OnGenerateMesh();
-
-	bGeneratedMeshRebuildPending = false;
 }
 
 

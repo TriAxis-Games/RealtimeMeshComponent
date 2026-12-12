@@ -14,6 +14,8 @@
 #include "RenderProxy/RealtimeMeshBufferSetProxy.h"
 #include "RenderProxy/RealtimeMeshSectionProxy.h"
 #include "RenderProxy/RealtimeMeshVertexFactory.h"
+#include "RenderProxy/RealtimeMeshStaticRayTracing.h"
+#include <atomic>
 
 
 enum class ERealtimeMeshStreamType_OLD
@@ -23,6 +25,42 @@ enum class ERealtimeMeshStreamType_OLD
 	Index,
 };
 static_assert(sizeof(ERealtimeMeshStreamType_OLD) == 4);
+
+int32 RealtimeMesh::AllocateUniqueKeySlot()
+{
+	// Starts at a random point, so a key saved with a mesh in another run is unlikely to come up again.
+	static std::atomic<uint32> Next(GetTypeHash(FGuid::NewGuid()));
+	const uint32 Offset = Next.fetch_add(1, std::memory_order_relaxed) & ((1u << 30) - 1);
+	return static_cast<int32>(0x80000000u | Offset);
+}
+
+namespace
+{
+	// Exports against the value itself, so no field is left out as equal to its default.
+	template <typename KeyType>
+	void ExportEveryField(const KeyType& Key, FString& ValueStr, UObject* Parent, int32 PortFlags, UObject* ExportRootScope)
+	{
+		KeyType::StaticStruct()->ExportText(ValueStr, &Key, &Key, Parent, PortFlags, ExportRootScope, /*bAllowNativeOverride*/ false);
+	}
+}
+
+bool FRealtimeMeshLODKey::ExportTextItem(FString& ValueStr, const FRealtimeMeshLODKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const
+{
+	ExportEveryField(*this, ValueStr, Parent, PortFlags, ExportRootScope);
+	return true;
+}
+
+bool FRealtimeMeshBufferSetKey::ExportTextItem(FString& ValueStr, const FRealtimeMeshBufferSetKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const
+{
+	ExportEveryField(*this, ValueStr, Parent, PortFlags, ExportRootScope);
+	return true;
+}
+
+bool FRealtimeMeshSectionKey::ExportTextItem(FString& ValueStr, const FRealtimeMeshSectionKey& DefaultValue, UObject* Parent, int32 PortFlags, UObject* ExportRootScope) const
+{
+	ExportEveryField(*this, ValueStr, Parent, PortFlags, ExportRootScope);
+	return true;
+}
 
 FArchive& operator<<(FArchive& Ar, FRealtimeMeshStreamKey& Key)
 {
@@ -45,6 +83,13 @@ FArchive& operator<<(FArchive& Ar, FRealtimeMeshStreamKey& Key)
 
 namespace RealtimeMesh
 {
+	FRealtimeMeshContext::FRealtimeMeshContext()
+		: RayTracingState(MakeUnique<FRealtimeMeshRayTracingState>())
+	{
+	}
+
+	FRealtimeMeshContext::~FRealtimeMeshContext() = default;
+
 	void FRealtimeMeshContext::SetOwnerMesh(URealtimeMesh* InOwningMesh, const FRealtimeMeshRef& InOwner)
 	{
 		OwningMesh = InOwningMesh;
@@ -53,7 +98,7 @@ namespace RealtimeMesh
 
 	ERHIFeatureLevel::Type FRealtimeMeshContext::GetFeatureLevel() const
 	{
-		if (const auto ProxyPinned = Proxy.Pin()) { return ProxyPinned->GetRHIFeatureLevel(); }
+		// One set of render resources serves every scene the mesh is drawn in, whatever their feature levels.
 		return GMaxRHIFeatureLevel;
 	}
 
@@ -64,11 +109,11 @@ namespace RealtimeMesh
 		return Mesh->CreateSection(InKey);
 	}
 
-	FRealtimeMeshSectionGroupRef FRealtimeMeshContext::CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const
+	FRealtimeMeshBufferSetRef FRealtimeMeshContext::CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const
 	{
 		const auto Mesh = Owner.Pin();
 		check(Mesh.IsValid());
-		return Mesh->CreateSectionGroup(InKey);
+		return Mesh->CreateBufferSet(InKey);
 	}
 
 	FRealtimeMeshLODRef FRealtimeMeshContext::CreateLOD(const FRealtimeMeshLODKey& InKey) const
@@ -85,16 +130,14 @@ namespace RealtimeMesh
 		return Mesh->CreateUpdateState();
 	}
 
-	// RT-side factories construct directly. The leaves don't currently customize
-	// RT proxy types (only data-side); if that ever changes, add a virtual on
-	// FRealtimeMeshProxy and route through the proxy weak-ptr.
+	// Leaves only customize data-side types, so render-thread proxies are constructed directly.
 	FRealtimeMeshSectionProxyRef FRealtimeMeshContext::CreateSectionProxy(const FRealtimeMeshSectionKey& InKey) const
 	{
 		return MakeShareable(new FRealtimeMeshSectionProxy(ConstCastSharedRef<FRealtimeMeshContext>(this->AsShared()), InKey),
 		                     FRealtimeMeshRenderThreadDeleter<FRealtimeMeshSectionProxy>());
 	}
 
-	FRealtimeMeshSectionGroupProxyRef FRealtimeMeshContext::CreateSectionGroupProxy(const FRealtimeMeshBufferSetKey& InKey) const
+	FRealtimeMeshBufferSetProxyRef FRealtimeMeshContext::CreateBufferSetProxy(const FRealtimeMeshBufferSetKey& InKey) const
 	{
 		return MakeShareable(new FRealtimeMeshBufferSetProxy(ConstCastSharedRef<FRealtimeMeshContext>(this->AsShared()), InKey),
 		                     FRealtimeMeshRenderThreadDeleter<FRealtimeMeshBufferSetProxy>());

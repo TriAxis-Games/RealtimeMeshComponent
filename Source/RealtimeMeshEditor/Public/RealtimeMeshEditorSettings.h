@@ -20,14 +20,14 @@ class REALTIMEMESHEDITOR_API URealtimeMeshEditorSettings : public UDeveloperSett
 
 public:
 	/**
-	 * Show an editor notification when a Realtime Mesh is placed in a scene using Lumen,
+	 * Show an editor notification when a Realtime Mesh is in an editor world whose platform supports Lumen,
 	 * pointing at RMC-Pro for runtime Lumen support. Ignored entirely when Pro is installed.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Notifications",
 		meta = (DisplayName = "Enable Pro upgrade notifications"))
 	bool bEnableProUpgradeNotifications = true;
 
-	/** Set when the notification is dismissed with "Don't show again", or after Pro is purchased. */
+	/** Set when the notification is dismissed with "Ignore", or when its "Buy Pro!" button is clicked. */
 	UPROPERTY(config, EditAnywhere, Category = "Notifications",
 		meta = (DisplayName = "Suppress Pro upgrade notification"))
 	bool bSuppressProUpgradeNotification = false;

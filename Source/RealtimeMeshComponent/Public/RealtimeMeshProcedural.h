@@ -16,19 +16,18 @@ class URealtimeMeshProcedural;
 
 
 /**
- * Mirror of UProceduralMeshComponent's FProcMeshTangent — preserves
- * the bFlipTangentY semantic. Defined here so RMC doesn't depend on
- * the ProceduralMeshComponent module.
+ * Mirror of FProcMeshTangent (same bFlipTangentY semantic), defined here so RMC
+ * doesn't depend on the ProceduralMeshComponent module.
  */
 USTRUCT(BlueprintType)
 struct REALTIMEMESHCOMPONENT_API FRealtimeMeshProceduralTangent
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Tangent)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh|Procedural")
 	FVector TangentX;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Tangent)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RealtimeMesh|Procedural")
 	bool bFlipTangentY;
 
 	FRealtimeMeshProceduralTangent()
@@ -61,33 +60,26 @@ namespace RealtimeMesh
 		{
 		}
 
-		// No factory overrides — Procedural uses the Managed-tier types
-		// (Section / BufferSet / LOD all from FRealtimeMeshManaged's factories).
-
 		friend class ::URealtimeMeshProcedural;
 	};
 }
 
 
 /**
- * PMC-parity UObject leaf for RMC. Mirrors UProceduralMeshComponent's
- * Blueprint surface so PMC users can migrate by find-and-replace. Backed
- * by FRealtimeMeshManaged for collision/Nanite/DistanceField/etc; uses
- * a fixed LocalVertexFactory layout internally. Each PMC int32 section
- * index maps to its own FRealtimeMeshBufferSetKey containing a single
- * section — independent vertex/index buffers per section, matching PMC's
- * "update is local" semantics.
+ * Mirrors UProceduralMeshComponent's Blueprint API so PMC users can migrate by
+ * find-and-replace. Each section index gets its own buffer set with a single
+ * section, so updating one section never touches the others (as in PMC), and
+ * draws with the material slot of the same index (created if missing).
  *
- * For users that want polymorphic stream layouts, polygroup auto-
- * sectioning, or per-frame minimum-copy updates, use URealtimeMeshSimple
- * with the builder/StreamSet API instead.
+ * For flexible stream layouts, polygroup auto-sectioning, or minimum-copy
+ * per-frame updates, use URealtimeMeshSimple with the StreamSet API instead.
  */
 UCLASS(Blueprintable)
 class REALTIMEMESHCOMPONENT_API URealtimeMeshProcedural : public URealtimeMeshManaged
 {
 	GENERATED_UCLASS_BODY()
 public:
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	static URealtimeMeshProcedural* InitializeRealtimeMeshProcedural(URealtimeMeshComponent* Owner);
 
 	TSharedRef<RealtimeMesh::FRealtimeMeshProcedural> GetProceduralMeshData() const
@@ -98,7 +90,7 @@ public:
 	/**
 	 * Create a mesh section. Replaces any existing section at the same index.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural",
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural",
 		meta = (DisplayName = "Create Mesh Section", AutoCreateRefTerm = "Normals,UV0,VertexColors,Tangents"))
 	void CreateMeshSection(int32 SectionIndex,
 						   const TArray<FVector>& Vertices,
@@ -112,12 +104,10 @@ public:
 	/**
 	 * Create a mesh section with linear-color vertex colors and 4 UV channels.
 	 *
-	 * bSRGBConversion controls how the FLinearColor inputs are packed into the
-	 * FColor vertex stream. Defaults to false (no conversion) so the values you
-	 * pass round-trip faithfully to the material's Vertex Color node; pass true
-	 * if you instead want the stored color to match the swatch when displayed.
+	 * bSRGBConversion: false (default) passes values unchanged to the material's
+	 * Vertex Color node; true makes the stored color match the swatch.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural",
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural",
 		meta = (DisplayName = "Create Mesh Section (LinearColor)", AutoCreateRefTerm = "Normals,UV0,UV1,UV2,UV3,VertexColors,Tangents", AdvancedDisplay = "UV1,UV2,UV3,bSRGBConversion"))
 	void CreateMeshSection_LinearColor(int32 SectionIndex,
 									   const TArray<FVector>& Vertices,
@@ -133,11 +123,10 @@ public:
 									   bool bSRGBConversion = false);
 
 	/**
-	 * Update vertex attributes on an existing section. Topology (triangles)
-	 * is not modified; index count must match the original CreateMeshSection.
-	 * Any of the optional arrays may be empty to leave that stream as-is.
+	 * Update vertex attributes on an existing section; triangles are not modified.
+	 * Leave an optional array empty to keep that stream as-is.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural",
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural",
 		meta = (DisplayName = "Update Mesh Section", AutoCreateRefTerm = "Normals,UV0,VertexColors,Tangents"))
 	void UpdateMeshSection(int32 SectionIndex,
 						   const TArray<FVector>& Vertices,
@@ -146,7 +135,7 @@ public:
 						   const TArray<FColor>& VertexColors,
 						   const TArray<FRealtimeMeshProceduralTangent>& Tangents);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural",
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural",
 		meta = (DisplayName = "Update Mesh Section (LinearColor)", AutoCreateRefTerm = "Normals,UV0,UV1,UV2,UV3,VertexColors,Tangents", AdvancedDisplay = "UV1,UV2,UV3,bSRGBConversion"))
 	void UpdateMeshSection_LinearColor(int32 SectionIndex,
 									   const TArray<FVector>& Vertices,
@@ -160,18 +149,16 @@ public:
 									   bool bSRGBConversion = false);
 
 	/**
-	 * Read a section's geometry back out into CPU arrays. Mirrors the data that
-	 * CreateMeshSection_LinearColor would have written: positions, the triangle
-	 * index buffer, and whichever vertex attributes the section actually carries
-	 * (normals/tangents, vertex colors, and up to 4 UV channels). Optional output
-	 * arrays are left empty when the corresponding stream isn't present.
+	 * Read a section's geometry back into CPU arrays. Optional outputs are left
+	 * empty when the section doesn't carry that stream; UV channels past the last
+	 * one supplied at creation (or by a later update) come back empty.
 	 *
-	 * Note: tangents come back with bFlipTangentY = false — the flip bit is baked
-	 * into the stored tangent basis at write time and can't be recovered.
+	 * Tangents come back with bFlipTangentY = false: the flip is baked into the
+	 * stored basis and can't be recovered.
 	 *
 	 * Returns false if no section exists at this index.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural",
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural",
 		meta = (DisplayName = "Get Mesh Section"))
 	bool GetMeshSection(int32 SectionIndex,
 						TArray<FVector>& Vertices,
@@ -185,48 +172,42 @@ public:
 						TArray<FRealtimeMeshProceduralTangent>& Tangents) const;
 
 	/** Remove the section at this index, if any. Index space is not compacted. */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void ClearMeshSection(int32 SectionIndex);
 
 	/** Remove every section. */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void ClearAllMeshSections();
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void SetMeshSectionVisible(int32 SectionIndex, bool bNewVisibility);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	bool IsMeshSectionVisible(int32 SectionIndex) const;
 
 	/**
-	 * Matches UProceduralMeshComponent semantics: counts the highest-ever-
-	 * allocated index plus one, including holes from ClearMeshSection.
+	 * As in UProceduralMeshComponent: highest-ever-allocated index plus one,
+	 * including holes from ClearMeshSection.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	int32 GetNumSections() const;
 
-	/**
-	 * Append a convex hull to this mesh's simple-collision shapes.
-	 * Translates to a new convex element on the Managed-tier
-	 * FRealtimeMeshSimpleGeometry.
-	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	/** Append a convex hull to this mesh's simple-collision shapes. */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void AddCollisionConvexMesh(const TArray<FVector>& ConvexVerts);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void ClearCollisionConvexMeshes();
 
 	/**
-	 * Whether the per-poly (complex) collision should also be usable as simple
-	 * collision. Mirrors UProceduralMeshComponent::bUseComplexAsSimpleCollision,
-	 * but routed through the Managed-tier collision config rather than exposed as
-	 * a raw property. Set to false if this mesh is given simple collision shapes
-	 * and is meant to be simulated.
+	 * Whether per-poly (complex) collision is also used as simple collision, like
+	 * UProceduralMeshComponent::bUseComplexAsSimpleCollision. Set to false if the
+	 * mesh has simple collision shapes and is meant to be simulated.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	bool GetUseComplexAsSimpleCollision() const;
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh|Procedural")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Procedural")
 	void SetUseComplexAsSimpleCollision(bool bNewUseComplexAsSimpleCollision);
 
 	virtual void Reset() override;
@@ -234,7 +215,7 @@ public:
 
 private:
 	UPROPERTY(Transient)
-	TMap<int32, FRealtimeMeshBufferSetKey> SectionGroupByIndex;
+	TMap<int32, FRealtimeMeshBufferSetKey> BufferSetByIndex;
 
 	UPROPERTY(Transient)
 	int32 MaxAllocatedIndex = 0;
@@ -242,4 +223,5 @@ private:
 	FRealtimeMeshBufferSetKey AllocateOrGetGroupKey(int32 SectionIndex);
 	bool TryGetGroupKey(int32 SectionIndex, FRealtimeMeshBufferSetKey& OutKey) const;
 	FRealtimeMeshSectionKey MakeSectionKey(const FRealtimeMeshBufferSetKey& GroupKey) const;
+	void EnsureMaterialSlotForSection(int32 SectionIndex);
 };

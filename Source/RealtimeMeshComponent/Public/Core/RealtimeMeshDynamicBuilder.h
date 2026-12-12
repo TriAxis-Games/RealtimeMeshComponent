@@ -10,46 +10,27 @@
 namespace RealtimeMesh
 {
 	/**
-	 * Non-templated, runtime-layout builder for RMC stream sets.
-	 *
-	 * Where it fits relative to TRealtimeMeshBuilderLocal:
-	 *   - TRealtimeMeshBuilderLocal is compile-time-typed. Its Add/Set methods
-	 *     are zero-cost format-matched accessors. Use it when the format is
-	 *     known at compile time and perf-critical hot loops want devirtualized
-	 *     writes.
-	 *   - FRealtimeMeshDynamicBuilder is runtime-typed. Format is decided at
-	 *     EnableX() time. Per-call writes pay a small layout-dispatch cost.
-	 *     Use it when:
-	 *       * The format is decided at runtime (e.g., Blueprint exposure).
-	 *       * Code needs to pass the builder by reference into non-templated
-	 *         utility functions.
-	 *       * You want native N-channel UV support without separately-managed
-	 *         strided-builder pointers per channel.
-	 *
-	 * Internally, this is a thin layer over the existing strided stream
-	 * builder template with runtime layout (void buffer type), plus three
-	 * FRealtimeMeshStreamLinkage instances driving size lockstep via the
-	 * batch API.
+	 * Non-templated builder whose stream formats are chosen at runtime (EnableX calls).
+	 * Per-call writes pay a small layout-dispatch cost; prefer TRealtimeMeshBuilderLocal
+	 * when the format is known at compile time and the loop is hot. Use this one for
+	 * runtime-decided formats, passing a builder into non-templated utilities, or
+	 * N-channel UVs. Three stream linkages keep vertex, triangle and depth-only
+	 * triangle streams the same length.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshDynamicBuilder
 	{
 	private:
 		FRealtimeMeshStreamSet& Streams;
 
-		// Required vertex / triangle streams.
 		TUniquePtr<TRealtimeMeshStreamBuilder<FVector3f, void>> Vertices;
 		TUniquePtr<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>> Triangles;
 
-		// Optional vertex-side streams.
 		TUniquePtr<TRealtimeMeshStreamBuilder<TRealtimeMeshTangents<FVector4f>, void>> Tangents;
 		TUniquePtr<TRealtimeMeshStreamBuilder<FColor, void>> Colors;
 
-		// TexCoords: an N-channel multi-element vertex stream + one strided
-		// builder per channel. Adding/removing channels resizes both the
-		// underlying stream and this array.
+		// One strided builder per channel of the single multi-element TexCoords stream.
 		TArray<TUniquePtr<TRealtimeMeshStridedStreamBuilder<FVector2f, void>>> TexCoordChannels;
 
-		// Optional triangle-side streams.
 		TUniquePtr<TRealtimeMeshStreamBuilder<TIndex3<uint32>, void>> DepthOnlyTriangles;
 		TUniquePtr<TRealtimeMeshStreamBuilder<uint32, void>> TrianglePolyGroups;
 		TUniquePtr<TRealtimeMeshStreamBuilder<uint32, void>> DepthOnlyTrianglePolyGroups;
@@ -58,108 +39,131 @@ namespace RealtimeMesh
 		FRealtimeMeshStreamLinkage TrianglesLinkage;
 		FRealtimeMeshStreamLinkage DepthOnlyTrianglesLinkage;
 
+		// Largest value the Triangles and PolyGroups streams' element types hold; a larger one widens the stream.
+		uint32 TriangleIndexLimit = MAX_uint32;
+		uint32 PolyGroupLimit = MAX_uint32;
+		bool bLoggedDroppedPolyGroup = false;
+
 	public:
-		// Constructs the builder over an externally-owned stream set. Allocates
-		// Position + Triangles streams (the required ones) if they don't already
-		// exist, with default layouts (FVector3f position, uint16 indices). To
-		// use higher-precision indices, call EnableHighPrecisionIndices() after
-		// construction before adding any data.
+		// InStreams must outlive the builder. Valid layouts follow FRealtimeMeshStreamSchema.
+		// Position is always FVector3f: a missing stream is added and an existing one in another
+		// format is converted. An existing Triangles stream keeps its index type (one index per row
+		// is laid out as three per row); a new one is uint16. A 16 bit Triangles or PolyGroups stream
+		// becomes 32 bit, keeping its rows, the first time a value doesn't fit. Existing Tangents, Color, TexCoords, PolyGroups,
+		// DepthOnlyTriangles and DepthOnlyPolyGroups streams with a valid layout are enabled in the
+		// type they have, and resized to match the vertex (or triangle) count; the depth-only ones are
+		// only kept as data. An existing optional stream whose layout isn't valid for its key is left
+		// out, with a warning. A type the GPU can't draw from is logged once.
 		explicit FRealtimeMeshDynamicBuilder(FRealtimeMeshStreamSet& InStreams);
 
-		// Non-copyable, non-movable — the contained linkages aren't movable, and
-		// the strided-builder TUniquePtrs would need rebinding on move anyway.
+		// Non-copyable and non-movable: the linkages aren't movable and the strided builders
+		// would need rebinding.
 		FRealtimeMeshDynamicBuilder(const FRealtimeMeshDynamicBuilder&) = delete;
 		FRealtimeMeshDynamicBuilder(FRealtimeMeshDynamicBuilder&&) = delete;
 		FRealtimeMeshDynamicBuilder& operator=(const FRealtimeMeshDynamicBuilder&) = delete;
 		FRealtimeMeshDynamicBuilder& operator=(FRealtimeMeshDynamicBuilder&&) = delete;
 
-		// ---- Stream enablement / configuration ----
+		// Enabling a stream that is already enabled keeps its rows: in another element type they are
+		// converted to the requested one (an integer that doesn't fit is clamped, with a warning), and
+		// TexCoords with another channel count keeps the channels both counts have (dropping channels
+		// is logged).
 
-		// Tangents (Normal + Tangent packed as two-element row). ElementType is
-		// the per-tangent storage type (FPackedNormal, FPackedRGBA16N, FVector4f).
+		// Normal + Tangent as a two-element row, stored in ElementType: FPackedNormal or
+		// FPackedRGBA16N for the GPU, or another type that converts to FPackedNormal.
 		void EnableTangents(const FRealtimeMeshElementType& ElementType);
 		void EnableTangents() { EnableTangents(GetRealtimeMeshDataElementType<FPackedNormal>()); }
 		void DisableTangents();
 		bool HasTangents() const { return Tangents.IsValid(); }
 
-		// Vertex colors. Always stored as FColor.
+		// Colors are written as FColor. A new stream is FColor; a Color stream the set already had when the builder
+		// was created keeps its own type.
 		void EnableColors();
 		void DisableColors();
 		bool HasColors() const { return Colors.IsValid(); }
 		bool HasVertexColors() const { return HasColors(); }  // Compat alias matching TRealtimeMeshBuilderLocal.
 
-		// Tex coords. ElementType is the per-channel storage type
-		// (FVector2f, FVector2DHalf). NumChannels in [1, REALTIME_MESH_MAX_TEX_COORDS].
+		// Stored in ElementType: FVector2f or FVector2DHalf for the GPU, or another type that
+		// converts to FVector2f. NumChannels is clamped to [1, REALTIME_MESH_MAX_TEX_COORDS].
 		void EnableTexCoords(const FRealtimeMeshElementType& ElementType, int32 NumChannels);
 		void EnableTexCoords(int32 NumChannels = 1) { EnableTexCoords(GetRealtimeMeshDataElementType<FVector2DHalf>(), NumChannels); }
 		void DisableTexCoords();
 		bool HasTexCoords() const { return TexCoordChannels.Num() > 0; }
 		int32 NumTexCoordChannels() const { return TexCoordChannels.Num(); }
 
-		// Replaces the triangle index format. Pre-enabled at construction with
-		// uint16. Call this before adding any triangles to switch to uint32.
+		// uint16, int16, uint32 or int32; defaults to uint16. Only valid while there are no triangles. A 16 bit
+		// type becomes 32 bit when an index doesn't fit.
 		void SetTriangleIndexType(const FRealtimeMeshElementType& IndexType);
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void EnableDepthOnlyTriangles(const FRealtimeMeshElementType& IndexType);
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void DisableDepthOnlyTriangles();
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		bool HasDepthOnlyTriangles() const { return DepthOnlyTriangles.IsValid(); }
 
 		void EnablePolyGroups(const FRealtimeMeshElementType& IndexType);
 		void DisablePolyGroups();
 		bool HasPolyGroups() const { return TrianglePolyGroups.IsValid(); }
 
-		// ---- Bulk-add via linkage batch API ----
+		// Grows every vertex-side stream by NumRows, filled with each stream's default.
+		// Returns the first new row index.
+		int32 AddVerticesDefaulted(int32 NumRows) { return VerticesLinkage.AddRowsDefaulted(NumRows); }
 
-		// Adds N vertex rows across all vertex-side linked streams (Position,
-		// Tangents, TexCoords, Color) in one growth pass. Returns the starting
-		// row index. New rows are zero-filled with each stream's default.
-		int32 AddVerticesZeroed(int32 NumRows) { return VerticesLinkage.AddRowsZeroed(NumRows); }
-
-		// Adds N vertex rows uninitialized. Caller must write every byte of
-		// every linked stream's new rows before the data is read.
+		// Caller must write every new row of every linked stream before the data is read.
 		int32 AddVerticesUninitialized(int32 NumRows) { return VerticesLinkage.AddRowsUninitialized(NumRows); }
 
-		int32 AddTrianglesZeroed(int32 NumRows) { return TrianglesLinkage.AddRowsZeroed(NumRows); }
+		int32 AddTrianglesDefaulted(int32 NumRows) { return TrianglesLinkage.AddRowsDefaulted(NumRows); }
 		int32 AddTrianglesUninitialized(int32 NumRows) { return TrianglesLinkage.AddRowsUninitialized(NumRows); }
 
-		int32 AddDepthOnlyTrianglesZeroed(int32 NumRows) { return DepthOnlyTrianglesLinkage.AddRowsZeroed(NumRows); }
+		UE_DEPRECATED(5.8, "Renamed to AddVerticesDefaulted: new rows take each stream's default row, not zero.")
+		int32 AddVerticesZeroed(int32 NumRows) { return AddVerticesDefaulted(NumRows); }
+		UE_DEPRECATED(5.8, "Renamed to AddTrianglesDefaulted: new rows take each stream's default row, not zero.")
+		int32 AddTrianglesZeroed(int32 NumRows) { return AddTrianglesDefaulted(NumRows); }
+
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
+		int32 AddDepthOnlyTrianglesZeroed(int32 NumRows) { return DepthOnlyTrianglesLinkage.AddRowsDefaulted(NumRows); }
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTrianglesUninitialized(int32 NumRows) { return DepthOnlyTrianglesLinkage.AddRowsUninitialized(NumRows); }
 
-		// Pre-allocate capacity for upcoming AddVertices / AddTriangles calls.
 		void ReserveAdditionalVertices(int32 N) { VerticesLinkage.ReserveRows(VerticesLinkage.GetNumRows() + N); }
 		void ReserveAdditionalTriangles(int32 N) { TrianglesLinkage.ReserveRows(TrianglesLinkage.GetNumRows() + N); }
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void ReserveAdditionalDepthOnlyTriangles(int32 N) { DepthOnlyTrianglesLinkage.ReserveRows(DepthOnlyTrianglesLinkage.GetNumRows() + N); }
-
-		// ---- Empty / Reset ----
 
 		void EmptyVertices();
 		void EmptyTriangles();
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void EmptyDepthOnlyTriangles();
 		void Reset();
 
-		// ---- Per-row writes (runtime-converting; slow path) ----
+		// Per-row writes convert at runtime (slow path).
 
 		void SetPosition(int32 Row, const FVector3f& Value);
 		void SetTangents(int32 Row, const FVector3f& Normal, const FVector3f& Tangent);
-		// Three-vector form: computes tangent.W (handedness) from normal x tangent
-		// vs. the supplied binormal.
+		// Derives tangent W (handedness) from the supplied binormal.
 		void SetTangents(int32 Row, const FVector3f& Normal, const FVector3f& Binormal, const FVector3f& Tangent);
 		void SetColor(int32 Row, const FColor& Value);
 		void SetColor(int32 Row, const FLinearColor& Value);
 		void SetTexCoord(int32 Row, int32 Channel, const FVector2f& Value);
 		void SetTriangle(int32 Row, uint32 A, uint32 B, uint32 C);
+		// Without poly groups enabled the triangle is written and a non-zero poly group is dropped, which is logged
+		// once per builder.
 		void SetTriangle(int32 Row, uint32 A, uint32 B, uint32 C, uint32 PolyGroup);
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyTriangle(int32 Row, uint32 A, uint32 B, uint32 C);
 		void SetPolyGroup(int32 Row, uint32 PolyGroupIndex);
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyPolyGroup(int32 Row, uint32 PolyGroupIndex);
 
-		// Convenience: add-and-set in one call. Returns the new row index.
+		// Returns the new row index.
 		int32 AddVertex(const FVector3f& Position);
 		int32 AddTriangle(uint32 A, uint32 B, uint32 C);
+		// Without poly groups enabled, as SetTriangle with a poly group.
 		int32 AddTriangle(uint32 A, uint32 B, uint32 C, uint32 PolyGroup);
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTriangle(uint32 A, uint32 B, uint32 C);
 
-		// ---- Per-row reads (runtime-converting; slow path) ----
+		// Per-row reads convert at runtime (slow path).
 
 		FVector3f GetPosition(int32 Row) const;
 		FVector3f GetNormal(int32 Row) const;
@@ -167,23 +171,21 @@ namespace RealtimeMesh
 		FColor GetColor(int32 Row) const;
 		FVector2f GetTexCoord(int32 Row, int32 Channel) const;
 		TIndex3<uint32> GetTriangle(int32 Row) const;
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		TIndex3<uint32> GetDepthOnlyTriangle(int32 Row) const;
 		uint32 GetPolyGroup(int32 Row) const;
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		uint32 GetDepthOnlyPolyGroup(int32 Row) const;
-
-		// ---- Counts ----
 
 		int32 NumVertices() const { return VerticesLinkage.GetNumRows(); }
 		int32 NumTriangles() const { return TrianglesLinkage.GetNumRows(); }
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 NumDepthOnlyTriangles() const { return DepthOnlyTrianglesLinkage.GetNumRows(); }
-
-		// ---- Stream access for utility code ----
 
 		FRealtimeMeshStreamSet& GetStreamSet() { return Streams; }
 		const FRealtimeMeshStreamSet& GetStreamSet() const { return Streams; }
 
-		// Untyped stream getters — utilities pair these with TLayoutDispatch
-		// or per-row converting accessors to write generic code.
+		// Untyped; pair with TLayoutDispatch or the converting accessors. Null when not enabled.
 		const FRealtimeMeshStream* GetPositionStream() const { return Vertices ? &Vertices->GetStream() : nullptr; }
 		const FRealtimeMeshStream* GetTangentsStream() const { return Tangents ? &Tangents->GetStream() : nullptr; }
 		const FRealtimeMeshStream* GetColorStream() const { return Colors ? &Colors->GetStream() : nullptr; }
@@ -191,8 +193,12 @@ namespace RealtimeMesh
 		const FRealtimeMeshStream* GetTriangleStream() const { return Triangles ? &Triangles->GetStream() : nullptr; }
 
 	private:
-		// Rebuild the per-channel strided builders to match a freshly-allocated
-		// or replaced TexCoords stream. Called by EnableTexCoords / Reset.
+		// Re-creates the per-channel strided builders after the TexCoords stream is replaced.
 		void RebuildTexCoordChannels();
+		FRealtimeMeshStream& FindOrAddDepthOnlyPolyGroups(const FRealtimeMeshBufferLayout& PolyGroupLayout);
+		void BindTriangleBuilder(FRealtimeMeshStream& Stream);
+		void BindPolyGroupBuilder(FRealtimeMeshStream& Stream);
+		void WidenTriangles();
+		void WidenPolyGroups();
 	};
 }

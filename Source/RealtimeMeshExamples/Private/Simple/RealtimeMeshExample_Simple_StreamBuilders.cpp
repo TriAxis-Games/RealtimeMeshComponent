@@ -7,14 +7,14 @@ using namespace RealtimeMesh;
 
 ARealtimeMeshExample_Simple_StreamBuilders::ARealtimeMeshExample_Simple_StreamBuilders()
 {
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_StreamBuilders",
 		"URealtimeMeshSimple: build a mesh from individual per-stream builders instead of the all-in-one local builder.");
 }
 
-void ARealtimeMeshExample_Simple_StreamBuilders::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Simple_StreamBuilders::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 
 	FRealtimeMeshStreamSet StreamSet;
@@ -72,17 +72,12 @@ void ARealtimeMeshExample_Simple_StreamBuilders::OnConstruction(const FTransform
 	TrianglesBuilder.Add(TIndex3<uint32>(V2, V1, V0));
 	PolygroupsBuilder.Add(1);
 
+	// The sections created for poly groups 0 and 1 draw with material slots 0 and 1.
 	RealtimeMesh->SetupMaterialSlot(0, "PrimaryMaterial");
 	RealtimeMesh->SetupMaterialSlot(1, "SecondaryMaterial");
 
 	const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(0, FName("Triangle"));
-	const FRealtimeMeshSectionKey PolyGroup0SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 0);
-	const FRealtimeMeshSectionKey PolyGroup1SectionKey = FRealtimeMeshSectionKey::CreateForPolyGroup(GroupKey, 1);
-
-	RealtimeMesh->CreateBufferSet(GroupKey, StreamSet);
-
-	RealtimeMesh->UpdateSectionConfig(PolyGroup0SectionKey, FRealtimeMeshSectionConfig(0));
-	RealtimeMesh->UpdateSectionConfig(PolyGroup1SectionKey, FRealtimeMeshSectionConfig(1));
+	RealtimeMesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet));
 
 	VerifyMeshBuilt();
 }

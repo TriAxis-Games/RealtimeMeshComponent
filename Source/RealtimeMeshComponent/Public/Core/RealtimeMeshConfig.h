@@ -26,5 +26,5 @@ struct FRealtimeMeshConfig
 		return !(*this == Other);
 	}
 
-	friend FArchive& operator<<(FArchive& Ar, FRealtimeMeshConfig& Config);
+	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshConfig& Config);
 };

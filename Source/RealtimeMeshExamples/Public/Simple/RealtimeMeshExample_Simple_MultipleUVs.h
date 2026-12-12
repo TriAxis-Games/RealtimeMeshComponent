@@ -7,9 +7,8 @@
 #include "RealtimeMeshExample_Simple_MultipleUVs.generated.h"
 
 /**
- * Same triangle as HelloTriangle but with two UV channels per vertex. The builder
- * template's channel count (the trailing "2") enables the second texcoord stream;
- * SetTexCoord(channel, value) writes each one.
+ * HelloTriangle with two UV channels per vertex. The builder's trailing template
+ * argument (2) sets the channel count; SetTexCoord(channel, value) writes each one.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_MultipleUVs : public ARealtimeMeshExampleActor
@@ -20,5 +19,5 @@ public:
 	ARealtimeMeshExample_Simple_MultipleUVs();
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };

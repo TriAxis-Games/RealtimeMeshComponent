@@ -20,11 +20,51 @@
 
 #define LOCTEXT_NAMESPACE "RealtimeMeshEditorModule"
 
-// How long "Later" defers the upgrade notification, and the hard ceiling on how many
-// times it may ever be shown. Both are deliberately conservative: this is an upsell,
-// not a warning, and it must never become background noise.
+// Defer window and lifetime show cap for the upgrade notification. Kept conservative: it's an
+// upsell, not a warning.
 static constexpr int32 GRealtimeMeshProNotificationDeferDays = 30;
 static constexpr int32 GRealtimeMeshProNotificationMaxShows = 3;
+
+namespace
+{
+	bool IsRealtimeMeshProInstalled()
+	{
+		// Check for the Pro-only Ext module first: both tiers are named RealtimeMeshComponent, so
+		// FindPlugin can resolve to a stale Core copy left behind after upgrading.
+		if (FModuleManager::Get().IsModuleLoaded(TEXT("RealtimeMeshExt")) ||
+			FModuleManager::Get().ModuleExists(TEXT("RealtimeMeshExt")))
+		{
+			return true;
+		}
+
+		if (auto Plugin = IPluginManager::Get().FindPlugin(TEXT("RealtimeMeshComponent")))
+		{
+			return Plugin->GetDescriptor().FriendlyName.Contains(TEXT("Pro")) ||
+				Plugin->GetDescriptor().Modules.ContainsByPredicate([](const FModuleDescriptor& Module)
+				{
+					return Module.Name == TEXT("RealtimeMeshExt");
+				});
+		}
+		return false;
+	}
+
+	// Entries of both Realtime Mesh menus, the main menu one and the toolbar dropdown. Store links only
+	// for users who don't already own Pro.
+	TArray<TSharedPtr<FUICommandInfo>> GetRealtimeMeshMenuCommands()
+	{
+		const FRealtimeMeshEditorCommands& Commands = FRealtimeMeshEditorCommands::Get();
+		TArray<TSharedPtr<FUICommandInfo>> Entries;
+		if (!IsRealtimeMeshProInstalled())
+		{
+			Entries.Add(Commands.MarketplaceProAction);
+			Entries.Add(Commands.MarketplaceCoreAction);
+		}
+		Entries.Add(Commands.DiscordAction);
+		Entries.Add(Commands.DocumentationAction);
+		Entries.Add(Commands.IssuesAction);
+		return Entries;
+	}
+}
 
 static bool GRealtimeMeshNotifyLumenUseInCore = true;
 static FAutoConsoleVariableRef CVarRealtimeMeshEnableProUpgradeNotifications(
@@ -32,9 +72,8 @@ static FAutoConsoleVariableRef CVarRealtimeMeshEnableProUpgradeNotifications(
 	GRealtimeMeshNotifyLumenUseInCore,
 	TEXT("Show the editor notification pointing Core users at RMC-Pro for runtime Lumen support. No effect when Pro is installed."),
 	ECVF_Default);
-// Legacy spelling, kept so existing ini/console settings keep working. The old name was
-// misleading: it gates the notification shown in Core, not anything in Pro.
-static FAutoConsoleVariableRef CVarRealtimeMeshNotifyLumenUseInCore_Legacy(
+// The name existing ini files and console settings use.
+static FAutoConsoleVariableRef CVarRealtimeMeshNotifyLumenUseInCoreAlias(
 	TEXT("RealtimeMesh.EnableNotificationsForLumenSupportInPro"),
 	GRealtimeMeshNotifyLumenUseInCore,
 	TEXT("Deprecated alias for RealtimeMesh.EnableProUpgradeNotifications."),
@@ -78,11 +117,11 @@ void FRealtimeMeshEditorModule::StartupModule()
 	UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FRealtimeMeshEditorModule::RegisterMenus));
 
 
-	FEditorDelegates::OnMapOpened.AddLambda([this](const FString&, bool)
+	OnMapOpenedHandle = FEditorDelegates::OnMapOpened.AddLambda([this](const FString&, bool)
 	{
 		SetupEditorTimer();
 	});
-	FEditorDelegates::OnMapLoad.AddLambda([this](const FString&, FCanLoadMap&)
+	OnMapLoadHandle = FEditorDelegates::OnMapLoad.AddLambda([this](const FString&, FCanLoadMap&)
 	{		
 		SetupEditorTimer();
 	});
@@ -90,13 +129,12 @@ void FRealtimeMeshEditorModule::StartupModule()
 
 void FRealtimeMeshEditorModule::ShutdownModule()
 {	
-	if (GEditor && LumenUseCheckHandle.IsValid())
-	{
-		if (GEditor->IsTimerManagerValid())
-		{
-			GEditor->GetTimerManager().Get().ClearTimer(LumenUseCheckHandle);
-		}
-	}
+	FEditorDelegates::OnMapOpened.Remove(OnMapOpenedHandle);
+	FEditorDelegates::OnMapLoad.Remove(OnMapLoadHandle);
+	OnMapOpenedHandle.Reset();
+	OnMapLoadHandle.Reset();
+
+	ClearLumenUseTimer();
 
 	if (FModuleManager::Get().IsModuleLoaded("PropertyEditor"))
 	{
@@ -122,17 +160,9 @@ void FRealtimeMeshEditorModule::RegisterMenus()
 
 		FToolMenuSection& Section = Menu->FindOrAddSection("Tools");
 
+		for (const TSharedPtr<FUICommandInfo>& Command : GetRealtimeMeshMenuCommands())
 		{
-			// Store links are for people who don't already own Pro; showing "Get RMC-Pro on Fab"
-			// to a Pro user is just noise in their menu.
-			if (!IsProVersion())
-			{
-				Section.AddMenuEntryWithCommandList(FRealtimeMeshEditorCommands::Get().MarketplaceProAction, PluginCommands);
-				Section.AddMenuEntryWithCommandList(FRealtimeMeshEditorCommands::Get().MarketplaceCoreAction, PluginCommands);
-			}
-			Section.AddMenuEntryWithCommandList(FRealtimeMeshEditorCommands::Get().DiscordAction, PluginCommands);
-			Section.AddMenuEntryWithCommandList(FRealtimeMeshEditorCommands::Get().DocumentationAction, PluginCommands);
-			Section.AddMenuEntryWithCommandList(FRealtimeMeshEditorCommands::Get().IssuesAction, PluginCommands);
+			Section.AddMenuEntryWithCommandList(Command, PluginCommands);
 		}
 	}
 
@@ -162,11 +192,10 @@ TSharedRef<SWidget> FRealtimeMeshEditorModule::GenerateToolbarMenuContent(TShare
 
 	MenuBuilder.BeginSection("RealtimeMesh", LOCTEXT("RealtimeMesh", "Realtime Mesh"));
 	{
-		MenuBuilder.AddMenuEntry(FRealtimeMeshEditorCommands::Get().MarketplaceProAction);
-		MenuBuilder.AddMenuEntry(FRealtimeMeshEditorCommands::Get().MarketplaceCoreAction);
-		MenuBuilder.AddMenuEntry(FRealtimeMeshEditorCommands::Get().DiscordAction);
-		MenuBuilder.AddMenuEntry(FRealtimeMeshEditorCommands::Get().DocumentationAction);
-		MenuBuilder.AddMenuEntry(FRealtimeMeshEditorCommands::Get().IssuesAction);
+		for (const TSharedPtr<FUICommandInfo>& Command : GetRealtimeMeshMenuCommands())
+		{
+			MenuBuilder.AddMenuEntry(Command);
+		}
 	}
 	MenuBuilder.EndSection();
 	return MenuBuilder.MakeWidget();
@@ -174,12 +203,12 @@ TSharedRef<SWidget> FRealtimeMeshEditorModule::GenerateToolbarMenuContent(TShare
 
 void FRealtimeMeshEditorModule::MarketplaceProButtonClicked()
 {
-	FPlatformProcess::LaunchURL(TEXT("https://www.unrealengine.com/marketplace/en-US/product/realtime-mesh-component-pro"), nullptr, nullptr);
+	FPlatformProcess::LaunchURL(TEXT("https://www.fab.com/listings/c04e6977-a3bd-4e24-b0a2-0b696bee90da"), nullptr, nullptr);
 }
 
 void FRealtimeMeshEditorModule::MarketplaceCoreButtonClicked()
 {
-	FPlatformProcess::LaunchURL(TEXT("https://www.unrealengine.com/marketplace/en-US/product/runtime-mesh-component"), nullptr, nullptr);
+	FPlatformProcess::LaunchURL(TEXT("https://www.fab.com/listings/bb2e4fbb-617c-41d3-aac6-e181eddf8b3b"), nullptr, nullptr);
 }
 
 void FRealtimeMeshEditorModule::DiscordButtonClicked()
@@ -199,63 +228,59 @@ void FRealtimeMeshEditorModule::IssuesButtonClicked()
 
 bool FRealtimeMeshEditorModule::IsProVersion()
 {
-	// Primary check: is the Pro-only Ext module actually present in this build? Both tiers ship a
-	// file named RealtimeMeshComponent.uplugin, so a name-based FindPlugin can resolve to a stale
-	// Core copy (e.g. left in Engine/Plugins/Marketplace after upgrading) and wrongly report Core.
-	if (FModuleManager::Get().IsModuleLoaded(TEXT("RealtimeMeshExt")) ||
-		FModuleManager::Get().ModuleExists(TEXT("RealtimeMeshExt")))
-	{
-		return true;
-	}
-
-	// Fallback: inspect the descriptor.
-	if (auto Plugin = IPluginManager::Get().FindPlugin(TEXT("RealtimeMeshComponent")))
-	{
-		return Plugin->GetDescriptor().FriendlyName.Contains(TEXT("Pro")) ||
-			Plugin->GetDescriptor().Modules.ContainsByPredicate([](const FModuleDescriptor& Module)
-			{
-				return Module.Name == TEXT("RealtimeMeshExt");
-			});
-	}
-	return false;
+	return IsRealtimeMeshProInstalled();
 }
 
 void FRealtimeMeshEditorModule::SetupEditorTimer()
 {
-	if (!IsProVersion())
+	if (CanNeverShowLumenNotification())
 	{
-		if (GEditor && !LumenUseCheckHandle.IsValid())
+		return;
+	}
+
+	if (GEditor && !LumenUseCheckHandle.IsValid())
+	{
+		if (GEditor->IsTimerManagerValid())
 		{
-			// In editor use the editor manager
-			if (GEditor->IsTimerManagerValid())
-			{
-				GEditor->GetTimerManager().Get().SetTimer(LumenUseCheckHandle,
-					FTimerDelegate::CreateRaw(this, &FRealtimeMeshEditorModule::CheckLumenUseTimer), 30.0f, true, 300.0f);
-			}
+			GEditor->GetTimerManager().Get().SetTimer(LumenUseCheckHandle,
+				FTimerDelegate::CreateRaw(this, &FRealtimeMeshEditorModule::CheckLumenUseTimer), 30.0f, true, 300.0f);
 		}
 	}
 }
 
-void FRealtimeMeshEditorModule::ShowLumenNotification()
+void FRealtimeMeshEditorModule::ClearLumenUseTimer()
 {
-	if (LumenNotification.Pin() || IsProVersion() || !GRealtimeMeshNotifyLumenUseInCore)
+	if (GEditor && LumenUseCheckHandle.IsValid() && GEditor->IsTimerManagerValid())
 	{
-		return;
+		GEditor->GetTimerManager().Get().ClearTimer(LumenUseCheckHandle);
+	}
+	LumenUseCheckHandle.Invalidate();
+}
+
+bool FRealtimeMeshEditorModule::CanNeverShowLumenNotification()
+{
+	const URealtimeMeshEditorSettings* EditorSettings = GetDefault<URealtimeMeshEditorSettings>();
+	// The lifetime cap is independent of the defer window.
+	return IsProVersion()
+		|| EditorSettings->bSuppressProUpgradeNotification
+		|| EditorSettings->ProUpgradeNotificationShowCount >= GRealtimeMeshProNotificationMaxShows;
+}
+
+bool FRealtimeMeshEditorModule::CanShowLumenNotificationNow()
+{
+	if (LumenNotification.Pin() || !GRealtimeMeshNotifyLumenUseInCore || CanNeverShowLumenNotification())
+	{
+		return false;
 	}
 
 	const URealtimeMeshEditorSettings* EditorSettings = GetDefault<URealtimeMeshEditorSettings>();
-	if (!EditorSettings->bEnableProUpgradeNotifications || EditorSettings->bSuppressProUpgradeNotification)
-	{
-		return;
-	}
+	return EditorSettings->bEnableProUpgradeNotifications
+		&& FDateTime::UtcNow().ToUnixTimestamp() >= EditorSettings->NextProUpgradeNotificationTime;
+}
 
-	// Hard ceiling, independent of the defer window: after this many showings we stop for good.
-	if (EditorSettings->ProUpgradeNotificationShowCount >= GRealtimeMeshProNotificationMaxShows)
-	{
-		return;
-	}
-
-	if (FDateTime::UtcNow().ToUnixTimestamp() < EditorSettings->NextProUpgradeNotificationTime)
+void FRealtimeMeshEditorModule::ShowLumenNotification()
+{
+	if (!CanShowLumenNotificationNow())
 	{
 		return;
 	}
@@ -270,7 +295,7 @@ void FRealtimeMeshEditorModule::ShowLumenNotification()
 
 	Notification.ButtonDetails.Add(FNotificationButtonInfo(
 		LOCTEXT("BuyPro", "Buy Pro!"),
-		LOCTEXT("BuyProTooltip", "Open the Unreal Engine Marketplace to purchase the Pro version of the RealtimeMesh Component"),
+		LOCTEXT("BuyProTooltip", "Open Fab to purchase the Pro version of the RealtimeMesh Component"),
 		FSimpleDelegate::CreateRaw(this, &FRealtimeMeshEditorModule::HandleLumenNotificationBuyNowClicked)));
 	Notification.ButtonDetails.Add(FNotificationButtonInfo(
 		LOCTEXT("RemindMeLater", "Remind Me Later"),
@@ -281,7 +306,7 @@ void FRealtimeMeshEditorModule::ShowLumenNotification()
 		LOCTEXT("DontRemindMeTooltip", "Ignore this warning"),
 		FSimpleDelegate::CreateRaw(this, &FRealtimeMeshEditorModule::HandleLumenNotificationIgnoreClicked)));
 
-	// We will be keeping track of this ourselves
+	// Dismissed explicitly via the buttons.
 	Notification.bFireAndForget = false;
 	Notification.ExpireDuration = 0.0f;
 
@@ -300,8 +325,7 @@ void FRealtimeMeshEditorModule::ShowLumenNotification()
 	}
 }
 
-// Shared by the notification handlers below: records when (or whether) the notification may
-// appear again, persists that, and fades the toast out.
+// Records when (or whether) the notification may reappear, saves it, and fades the toast out.
 void FRealtimeMeshEditorModule::DismissLumenNotification(int32 DeferDays, bool bSuppressPermanently)
 {
 	URealtimeMeshEditorSettings* EditorSettings = GetMutableDefault<URealtimeMeshEditorSettings>();
@@ -341,24 +365,33 @@ void FRealtimeMeshEditorModule::HandleLumenNotificationIgnoreClicked()
 
 void FRealtimeMeshEditorModule::CheckLumenUseTimer()
 {
-	// Shows the notification if any editor world has both Lumen enabled and an active RMC.
-	bool bHasActiveRMC = false;
-	FGCScopeGuard GCGuard;
-	for (TObjectIterator<AActor> It; It; ++It)
+	if (CanNeverShowLumenNotification())
 	{
-		if (IsValid(*It) && !It->IsPendingKillPending() && IsValid(It->GetWorld()))
+		ClearLumenUseTimer();
+		return;
+	}
+
+	// The sweep below is the expensive part; skip it while the notification couldn't show anyway.
+	if (!CanShowLumenNotificationNow())
+	{
+		return;
+	}
+
+	// Shows the notification if any editor world whose platform supports Lumen GI has a Realtime Mesh Component.
+	bool bHasActiveRMC = false;
+	for (TObjectIterator<URealtimeMeshComponent> It; It; ++It)
+	{
+		const AActor* Owner = It->GetOwner();
+		if (!IsValid(*It) || !IsValid(Owner) || Owner->IsPendingKillPending() || !IsValid(Owner->GetWorld()))
 		{
-			if (It->GetWorld()->IsEditorWorld() && !It->GetWorld()->IsPreviewWorld())
-			{
-				if (DoesPlatformSupportLumenGI(GetFeatureLevelShaderPlatform(It->GetWorld()->Scene->GetFeatureLevel())))
-				{
-					if (IsValid(It->GetComponentByClass<URealtimeMeshComponent>()))
-					{
-						bHasActiveRMC = true;
-						break;
-					}
-				}
-			}
+			continue;
+		}
+		const UWorld* World = Owner->GetWorld();
+		if (World->IsEditorWorld() && !World->IsPreviewWorld() && World->Scene
+			&& DoesPlatformSupportLumenGI(GetFeatureLevelShaderPlatform(World->Scene->GetFeatureLevel())))
+		{
+			bHasActiveRMC = true;
+			break;
 		}
 	}
 	

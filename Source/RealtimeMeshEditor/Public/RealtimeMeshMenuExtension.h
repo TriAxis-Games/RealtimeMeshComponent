@@ -52,7 +52,7 @@ public:
 };
 
 
-class REALTIMEMESHEDITOR_API RealtimeMeshMenuExtension
+class UE_DEPRECATED(5.8, "RealtimeMeshMenuExtension does nothing; the editor module registers the Realtime Mesh menus itself.") REALTIMEMESHEDITOR_API RealtimeMeshMenuExtension
 {
 public:
 	RealtimeMeshMenuExtension();

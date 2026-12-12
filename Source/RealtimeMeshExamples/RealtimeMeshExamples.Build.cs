@@ -22,8 +22,6 @@ public class RealtimeMeshExamples : ModuleRules
             {
                 "CoreUObject",
                 "Engine",
-                "Slate",
-                "SlateCore",
 
                 // Pulled in by RealtimeMesh's async helpers (ENQUEUE_RENDER_COMMAND path) used in the AsyncBuild example
                 "RenderCore",

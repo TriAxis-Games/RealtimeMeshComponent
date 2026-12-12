@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+	<Type Name="RealtimeMesh::FRealtimeMeshElementType">
+		<DisplayString Condition="NumDatums &lt; 1 || Type == RealtimeMesh::ERealtimeMeshDatumType::Unknown">Invalid</DisplayString>
+		<DisplayString Condition="NumDatums == 1 &amp;&amp; Type == RealtimeMesh::ERealtimeMeshDatumType::RGB10A2">RGB10A2</DisplayString>
+		<DisplayString>{Type,en}{(int32)NumDatums}</DisplayString>
+	</Type>
+	<Type Name="RealtimeMesh::FRealtimeMeshBufferLayout">
+		<DisplayString Condition="ElementType.NumDatums &lt; 1 || ElementType.Type == RealtimeMesh::ERealtimeMeshDatumType::Unknown || NumElements &lt; 1">Invalid</DisplayString>
+		<DisplayString>{ElementType}x{NumElements}</DisplayString>
+	</Type>
+	<Type Name="FRealtimeMeshStreamKey">
+		<DisplayString Condition="StreamName.ComparisonIndex.Value != 0 || StreamType != ERealtimeMeshStreamType::Unknown">{StreamName}({StreamType,en})</DisplayString>
+		<DisplayString>Invalid</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::NatVisHelpers::TRawVisualizer&lt;*,2&gt;">
+		<DisplayString>{{X:{X}, Y:{Y}}}</DisplayString>
+	</Type>
+	<Type Name="RealtimeMesh::NatVisHelpers::TRawVisualizer&lt;*,3&gt;">
+		<DisplayString>{{X:{X}, Y:{Y}, Z:{Z}}}</DisplayString>
+	</Type>
+	<Type Name="RealtimeMesh::NatVisHelpers::TRawVisualizer&lt;*,4&gt;">
+		<DisplayString>{{X:{X}, Y:{Y}, Z:{Z}, W:{W}}}</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::NatVisHelpers::TRowVisualizer&lt;*,*&gt;">
+		<DisplayString>{Elements},na</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMeshStream">
+		<Intrinsic Name="IsValidLayout" Expression="Layout.ElementType.NumDatums &gt; 0 &amp;&amp; Layout.ElementType.Type != RealtimeMesh::ERealtimeMeshDatumType::Unknown &amp;&amp; Layout.NumElements &gt; 0" />
+
+		<DisplayString Condition="!IsValidLayout()">Invalid</DisplayString>
+		<DisplayString Condition="ArrayNum &lt; 0">Invalid</DisplayString>
+		<DisplayString Condition="ArrayMax &lt; ArrayNum">Invalid</DisplayString>
+		<DisplayString Condition="ArrayNum == 0">{StreamKey} Type:{Layout} Empty</DisplayString>
+		<DisplayString>{StreamKey} Type:{Layout} Num:{ArrayNum}</DisplayString>
+
+		<Expand>
+			<Item Name="Key">StreamKey</Item>
+			<Item Name="Layout">Layout</Item>
+			<Item Name="Num">ArrayNum</Item>
+			<Item Name="Max">ArrayMax</Item>
+			<Item Name="Stride">(int32)Stride</Item>
+			<Item Name="Linkage" Condition="Linkage != nullptr">Linkage</Item>
+			<!-- One string per row. Calls RealtimeMesh::NatVis::GetRowAsString (RealtimeMeshDataStream.cpp), exported so the
+			     linker keeps it; shows an error per row where the debugger can't evaluate functions. -->
+			<CustomListItems Condition="IsValidLayout()">
+				<Variable Name="RowIndex" InitialValue="0"/>
+				<Loop>
+					<Break Condition="RowIndex &gt;= ArrayNum"/>
+					<Item>RealtimeMesh::NatVis::GetRowAsString(*this, RowIndex)</Item>
+					<Exec>RowIndex += 1</Exec>
+				</Loop>
+			</CustomListItems>
+		</Expand>
+	</Type>
+
+	<Type Name="FRealtimeMeshStreamRange">
+		<DisplayString>V{Vertices} I{Indices}</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMeshBounds">
+		<DisplayString>User:{UserSetBounds} Computed:{CalculatedBounds}</DisplayString>
+	</Type>
+
+	<Type Name="FRealtimeMeshLODKey">
+		<DisplayString Condition="LODIndex &lt; 0">Invalid</DisplayString>
+		<DisplayString>[LOD {LODIndex}]</DisplayString>
+	</Type>
+
+	<Type Name="FRealtimeMeshBufferSetKey">
+		<DisplayString Condition="LODIndex &lt; 0">Invalid</DisplayString>
+		<DisplayString Condition="SlotName.ComparisonIndex.Value == 0">[LOD {(int32)LODIndex}, BufferSet {SlotIndex}]</DisplayString>
+		<DisplayString>[LOD {(int32)LODIndex}, BufferSet {SlotIndex} ({SlotName})]</DisplayString>
+	</Type>
+
+	<Type Name="FRealtimeMeshSectionKey">
+		<DisplayString Condition="LODIndex &lt; 0">Invalid</DisplayString>
+		<DisplayString Condition="SlotName.ComparisonIndex.Value == 0">[LOD {(int32)LODIndex}, Section {SlotIndex}, BufferSet {BufferSetSlotIndex}]</DisplayString>
+		<DisplayString>[LOD {(int32)LODIndex}, Section {SlotIndex} ({SlotName}), BufferSet {BufferSetSlotIndex}]</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMeshSection">
+		<DisplayString>{Key} Range:{StreamRange}</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMeshBufferSet">
+		<DisplayString>{Key} Streams:{Streams.Streams} Sections:{Sections}</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMeshLOD">
+		<DisplayString>{Key} BufferSets:{BufferSets}</DisplayString>
+	</Type>
+
+	<Type Name="RealtimeMesh::FRealtimeMesh">
+		<DisplayString>LODs:{LODs}</DisplayString>
+	</Type>
+</AutoVisualizer>

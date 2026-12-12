@@ -7,9 +7,9 @@ Your positions, normals, UVs, and colors all need to stay the same length. Add a
 
 A stream linkage (`FRealtimeMeshStreamLinkage`) does that bookkeeping. Bind a group of [streams](../streams/) to one, and any operation that changes the size of one of them changes all of them. You add a vertex once, then fill in only the attributes you care about. The rest get a default value.
 
-Two practical notes. A linkage holds raw pointers to the streams it binds, so those streams have to outlive it. And it cannot be copied or moved, so bind it where it sits. When it is destroyed it unbinds everything cleanly.
+A linkage holds raw pointers to the streams it binds, so keep each bound stream where it is while it is linked. A stream leaves its linkage when it is destroyed, and a linkage that is destroyed first releases its streams. The linkage itself cannot be copied or moved.
 
-Most of the time you will not create one by hand, because the [local mesh builder](../mesh-local-builder/) sets one up internally to keep its vertex streams in sync. This page is for when you are managing your own streams.
+The [local mesh builder](../mesh-local-builder/) sets one up for you. You only create one by hand when managing your own streams.
 
 ## Creating a stream linkage
 
@@ -50,16 +50,14 @@ int32 Index = PositionBuilder.Add(FVector3f(1, 0, 0));
 TangentsBuilder[Index] = FRealtimeMeshTangentsHighPrecision(FVector3f(0, 1, 0), FVector3f(0, 0, 1));
 ```
 
-That last comment is the one mistake everyone makes once. Add on one stream, index into the others.
-
 ## Adding many rows at once
 
-If you know up front how many rows you need, the batch API is dramatically faster than adding them one at a time. It works out the growth once and applies it to every stream in a single pass:
+If you know how many rows you need, the batch API is much faster than adding them one at a time:
 
 ```cpp
 // Add 100 rows to every linked stream, filled with each stream's default value.
 // Returns the index of the first new row.
-int32 Start = VerticesLinkage.AddRowsZeroed(100);
+int32 Start = VerticesLinkage.AddRowsDefaulted(100);
 
 // Or add 100 uninitialised rows, if you're about to write every one of them anyway.
 int32 StartRaw = VerticesLinkage.AddRowsUninitialized(100);
@@ -73,3 +71,13 @@ VerticesLinkage.RemoveRows(/* StartIdx */ 10, /* Count */ 5);
 // Reserve capacity across every linked stream.
 VerticesLinkage.ReserveRows(256);
 ```
+
+## Binding a stream that already has data
+
+A stream you bind takes on the row count of the streams already in the linkage. If it is shorter, the new rows get its default value. If it is longer, the extra rows are dropped, and a warning is logged so the lost data doesn't go unnoticed. Bind the stream that defines the row count (usually positions) first.
+
+## Assigning to a linked stream
+
+Assigning one stream to another (`LinkedStream = OtherStream`, or with `MoveTemp`) copies the data in but keeps `LinkedStream` in its linkage. The copied data is then fitted to the linkage's row count, the same way `BindStream` does it: padded with the default value, or cut down with a warning.
+
+The stream you move from is left empty and unlinked, with no key or layout, as if it had just been default constructed.

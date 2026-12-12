@@ -7,11 +7,9 @@
 #include "RealtimeMeshExample_Simple_HelloTriangle.generated.h"
 
 /**
- * The canonical first example: a single triangle on a URealtimeMeshSimple.
- *
- * Demonstrates the whole minimal pipeline — build a StreamSet with the local
- * builder, set up material slots, and create one section group. The triangle is
- * emitted twice (two poly groups / two sections) so it's visible from both sides.
+ * The first example: a single triangle on a URealtimeMeshSimple. Builds a StreamSet,
+ * sets up material slots and creates one buffer set. The triangle is added twice,
+ * in two poly groups, so it's visible from both sides.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_HelloTriangle : public ARealtimeMeshExampleActor
@@ -22,5 +20,5 @@ public:
 	ARealtimeMeshExample_Simple_HelloTriangle();
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };

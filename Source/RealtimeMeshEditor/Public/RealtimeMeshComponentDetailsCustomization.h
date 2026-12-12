@@ -15,10 +15,7 @@ class URealtimeMeshComponent;
 
 struct FRealtimeMeshStreamKey;
 
-/**
- * Details customization for URealtimeMeshComponent that shows mesh state information
- * including section count, vertex/triangle counts, Nanite usage, etc.
- */
+/** Details panel for URealtimeMeshComponent showing mesh stats (sections, vertex/triangle counts, Nanite). */
 class FRealtimeMeshComponentDetailsCustomization : public IDetailCustomization
 {
 public:
@@ -29,7 +26,7 @@ public:
 	virtual void CustomizeDetails(IDetailLayoutBuilder& DetailBuilder) override;
 
 private:
-	/** True when the current component is backed by a RealtimeMeshSimple with Nanite resources. */
+	/** True when the current component is backed by a managed mesh with Nanite resources. */
 	bool IsNaniteActive() const;
 	EVisibility GetNaniteSectionVisibility() const;
 	EVisibility GetStandardSectionVisibility() const;
@@ -46,8 +43,8 @@ private:
 	FText GetVertexCountText() const;
 	FText GetTriangleCountText() const;
 
-	// Shared by the two stat getters above: sums Num() (divided by Divisor) of the given
-	// stream across all section groups in LOD 0.
+	// LOD 0 vertices (Position stream, Divisor 1) or triangles (Triangles stream, Divisor 3) summed over its buffer
+	// sets, counting what the sections draw.
 	FText SumLOD0StreamElements(const FRealtimeMeshStreamKey& StreamKey, int32 Divisor) const;
 
 	/** Nanite section. */

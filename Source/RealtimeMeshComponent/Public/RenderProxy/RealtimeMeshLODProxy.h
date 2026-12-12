@@ -10,13 +10,8 @@
 namespace RealtimeMesh
 {
 	/**
-	 * Precomputed (buffer set, section) pair recorded in a LOD's render lists at
-	 * publish time. Rendering walks these lists directly instead of doing nested
-	 * mask iteration — UpdateCachedState builds the lists once per batch and the
-	 * snapshot's LOD clone gets them by copy.
-	 *
-	 * BufferSetIndex indexes into FRealtimeMeshLODProxy::BufferSets (the buffer
-	 * set tier). SectionIndex indexes into FRealtimeMeshLODProxy::Sections.
+	 * (buffer set, section) pair in a LOD's render lists, built once per batch by UpdateCachedState.
+	 * Indices are into FRealtimeMeshLODProxy::BufferSets and ::Sections.
 	 */
 	struct FRealtimeMeshRenderEntry
 	{
@@ -31,86 +26,60 @@ namespace RealtimeMesh
 		const FRealtimeMeshContextRef Context;
 		const FRealtimeMeshLODKey Key;
 
-		// Buffer-set tier. Holds streams, vertex factory, ray-tracing geometry.
-		// Sections live directly on the LOD below and reference their owning
-		// buffer set by key.
-		//
-		// Stored as TCowPtr so the type itself enforces that read access is
-		// const-only; any mutating code must go through Write() (which clones if
-		// the slot is shared with a published version). FindMutableBufferSet
-		// wraps that for the command-batch task helpers and also marks the slot
-		// touched.
+		using FBufferSetMap = TMap<FRealtimeMeshBufferSetKey, uint32>;
+		using FSectionMap = TMap<FRealtimeMeshSectionKey, uint32>;
+
+		// What UpdateCachedState derives from the buffer sets and sections. Immutable once built, so a clone shares it,
+		// and it is only built again when the slots or a draw mask change.
+		struct FRenderLists
+		{
+			// Active section indices per buffer set.
+			TMap<FRealtimeMeshBufferSetKey, TArray<int32>> ActiveSectionIndicesByBufferSet;
+			// Every section index per buffer set, active or not.
+			TMap<FRealtimeMeshBufferSetKey, TArray<int32>> SectionIndicesByBufferSet;
+			// AllRenderEntries covers every rendering pair, for the editor path that forces everything through dynamic draw.
+			TArray<FRealtimeMeshRenderEntry> AllRenderEntries;
+			TArray<FRealtimeMeshRenderEntry> StaticRenderEntries;
+			TArray<FRealtimeMeshRenderEntry> DynamicRenderEntries;
+			// Pairs sharing a buffer set are contiguous so callers can emit one BVH per buffer set.
+			TArray<FRealtimeMeshRenderEntry> RayTracingRenderEntries;
+			// Buffer sets with at least one entry in RayTracingRenderEntries.
+			TArray<int32> RayTracingBufferSetIndices;
+			// Buffer sets with any active rendering (used by debug visualization).
+			TArray<int32> ActiveBufferSetIndices;
+		};
+
+		// TCowPtr makes reads const-only; writes go through FindMutableBufferSet, which copies a shared slot.
 		TArray<TCowPtr<FRealtimeMeshBufferSetProxy>> BufferSets;
-		TMap<FRealtimeMeshBufferSetKey, uint32> BufferSetMap;
+		// Shared with clones until a slot is added or removed (MutableBufferSetMap copies it then).
+		TSharedRef<FBufferSetMap> BufferSetMap;
 
-		// Sections live here as a flat array. Each section knows its owning
-		// buffer set via its FRealtimeMeshSectionKey (which embeds the BS key).
-		// Multiple sections referencing the same BS is supported — storage is at
-		// the LOD level rather than inside the BS.
+		// Sections live on the LOD, not the buffer set, so several sections can share one buffer set.
 		TArray<TCowPtr<FRealtimeMeshSectionProxy>> Sections;
-		TMap<FRealtimeMeshSectionKey, uint32> SectionMap;
+		TSharedRef<FSectionMap> SectionMap;
 
-		// Indices into Sections, grouped by their owning buffer set key, filtered
-		// to only the active ones. Rebuilt by UpdateCachedState. The
-		// section-iterator shim on FRealtimeMeshBufferSetProxy walks the entry
-		// for its own key.
-		TMap<FRealtimeMeshBufferSetKey, TArray<int32>> ActiveSectionIndicesByBufferSet;
-
-		// Flat lists of (buffer set, section) pairs to render, computed once per
-		// batch by UpdateCachedState and shipped to every snapshot via Clone.
-		// Scene proxies walk these directly without mask iteration.
-		// AllRenderEntries covers any pair whose buffer set renders at all — used
-		// by the editor "force dynamic" path that draws everything via the
-		// dynamic path.
-		TArray<FRealtimeMeshRenderEntry> AllRenderEntries;
-		TArray<FRealtimeMeshRenderEntry> StaticRenderEntries;
-		TArray<FRealtimeMeshRenderEntry> DynamicRenderEntries;
-		// RayTracingRenderEntries are ordered so all pairs sharing a buffer set
-		// are contiguous — scene proxies can scan-and-group to emit one BVH per
-		// BS.
-		TArray<FRealtimeMeshRenderEntry> RayTracingRenderEntries;
-		// Buffer sets that contributed at least one section to
-		// RayTracingRenderEntries — used by GetDynamicRayTracingInstances to emit
-		// one BVH per BS.
-		TArray<int32> RayTracingBufferSetIndices;
-		// Buffer sets with any active rendering — used by debug-visualization
-		// paths that iterate per-BS (normals/tangents/etc).
-		TArray<int32> ActiveBufferSetIndices;
+		TSharedRef<const FRenderLists> RenderLists;
 
 		FRealtimeMeshLODConfig Config;
 		FRealtimeMeshDrawMask DrawMask;
 
-#if RHI_RAYTRACING
-		int32 StaticRayTraceBufferSet;
-#endif
-
-		// Draft-only scratch (not copied by Clone): tracks which children were
-		// COW'd or otherwise mutated during the current batch. UpdateCachedState
-		// walks only these instead of every child. Cleared by UpdateCachedState
-		// after it runs. On a published LOD these sets are empty.
+		// Draft-only, not copied by Clone: children mutated this batch, so UpdateCachedState visits only these.
 		TSet<int32> TouchedBufferSetIndices;
 		TSet<int32> TouchedSectionIndices;
 
-		// Draft-only scratch (not copied by Clone): indices into Sections /
-		// BufferSets tombstoned by RemoveSection / RemoveBufferSet during the
-		// current batch. Their array slots stay in place so every unaffected index
-		// — and the key maps — remain valid for the rest of the batch; the actual
-		// array compaction and single map rebuild happen once at the top of
-		// UpdateCachedState (CompactPendingRemovals). Empty on a published LOD.
+		// Draft-only, not copied by Clone: slots removed this batch. They stay in place so other indices
+		// and the key maps stay valid until CompactPendingRemovals runs in UpdateCachedState.
 		TSet<int32> PendingRemovedSectionIndices;
 		TSet<int32> PendingRemovedBufferSetIndices;
+
+		// Draft-only: slots were added or rebound, or the config changed, so the render lists are built again.
+		bool bLayoutChanged = false;
 
 	public:
 		FRealtimeMeshLODProxy(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshLODKey& InKey);
 		virtual ~FRealtimeMeshLODProxy();
 
-		/**
-		 * Produce a shallow clone for COW. The new LOD shares every BufferSet
-		 * and Section TSharedRef with the source — when a child later needs to
-		 * be mutated, FindMutableBufferSet / FindMutableSection clone that child
-		 * individually. Touched-tracking sets are NOT carried across, so the
-		 * clone starts with no pending updates.
-		 */
+		/** Shallow copy sharing every child, the key maps and the render lists with the source; starts with no touched or pending state. */
 		TSharedRef<FRealtimeMeshLODProxy> Clone() const;
 
 		const FRealtimeMeshLODKey& GetKey() const { return Key; }
@@ -118,71 +87,57 @@ namespace RealtimeMesh
 		FRealtimeMeshDrawMask GetDrawMask() const { return DrawMask; }
 		float GetScreenSize() const { return Config.ScreenSize; }
 
-		// Read accessors return const-pointing TSharedPtrs / TCowPtrs — callers
-		// can inspect the underlying nodes but cannot call mutating methods on
-		// them. To mutate, go through FindMutableBufferSet / FindMutableSection.
+		// Read-only; mutate through FindMutableBufferSet / FindMutableSection.
 		FRealtimeMeshBufferSetProxyConstPtr GetBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey) const;
 
-		// COW-aware mutable accessors used by the command-batch task helpers.
-		// Each looks up the child by key and, if the slot's TSharedPtr is shared
-		// with an older published version, clones the child into a draft-private
-		// copy before returning the raw pointer. The pointer is non-owning —
-		// workspace storage owns the lifetime. Marks the child as touched for
-		// the next UpdateCachedState pass.
+		// Copies the child first if it's shared with a published version, and marks it touched.
+		// Returns a non-owning pointer.
 		FRealtimeMeshBufferSetProxy* FindMutableBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey);
 		FRealtimeMeshSectionProxy* FindMutableSection(const FRealtimeMeshSectionKey& SectionKey);
 
-		// In-place fast update: returns the buffer set ONLY if its TCowPtr is uniquely
-		// owned (no published snapshot shares it), so its GPU buffers can be mutated in
-		// place. Unlike FindMutableBufferSet this never clones and never marks the slot
-		// touched. Returns nullptr if the slot is shared or absent.
+		// Returns the buffer set only if uniquely owned, for in-place GPU updates; never copies or marks
+		// touched. nullptr if shared or absent.
 		FRealtimeMeshBufferSetProxy* FindUniqueBufferSetForInPlace(const FRealtimeMeshBufferSetKey& BufferSetKey);
 
-		// Section accessors (sections live on the LOD post-flattening).
 		FRealtimeMeshSectionProxyConstPtr GetSection(const FRealtimeMeshSectionKey& SectionKey) const;
 		const TArray<TCowPtr<FRealtimeMeshSectionProxy>>& GetSections() const { return Sections; }
 		const TArray<TCowPtr<FRealtimeMeshBufferSetProxy>>& GetBufferSets() const { return BufferSets; }
 		const TArray<int32>* FindActiveSectionIndicesForBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey) const
 		{
-			return ActiveSectionIndicesByBufferSet.Find(BufferSetKey);
+			return RenderLists->ActiveSectionIndicesByBufferSet.Find(BufferSetKey);
 		}
 
-		// Back-compat shims: prior internal name was "SectionGroup". Forward
-		// to the BufferSet API so external code that still calls the old names
-		// keeps compiling.
+		UE_DEPRECATED(5.8, "Use GetBufferSet.")
 		FRealtimeMeshBufferSetProxyConstPtr GetSectionGroup(const FRealtimeMeshBufferSetKey& BufferSetKey) const { return GetBufferSet(BufferSetKey); }
+		UE_DEPRECATED(5.8, "Use GetBufferSets.")
 		const TArray<TCowPtr<FRealtimeMeshBufferSetProxy>>& GetSectionGroups() const { return GetBufferSets(); }
+		UE_DEPRECATED(5.8, "Use FindActiveSectionIndicesForBufferSet.")
 		const TArray<int32>* FindActiveSectionIndicesForGroup(const FRealtimeMeshBufferSetKey& BufferSetKey) const { return FindActiveSectionIndicesForBufferSet(BufferSetKey); }
 
-		// Flat render-list accessors. Scene proxies walk these directly to emit
-		// FMeshBatch / RT instance entries. Each entry resolves via GetSections()
-		// and GetBufferSets() indexed by SectionIndex / BufferSetIndex.
-		const TArray<FRealtimeMeshRenderEntry>& GetAllRenderEntries() const { return AllRenderEntries; }
-		const TArray<FRealtimeMeshRenderEntry>& GetStaticRenderEntries() const { return StaticRenderEntries; }
-		const TArray<FRealtimeMeshRenderEntry>& GetDynamicRenderEntries() const { return DynamicRenderEntries; }
-		const TArray<FRealtimeMeshRenderEntry>& GetRayTracingRenderEntries() const { return RayTracingRenderEntries; }
-		const TArray<int32>& GetRayTracingBufferSetIndices() const { return RayTracingBufferSetIndices; }
-		const TArray<int32>& GetActiveBufferSetIndices() const { return ActiveBufferSetIndices; }
+		const TArray<FRealtimeMeshRenderEntry>& GetAllRenderEntries() const { return RenderLists->AllRenderEntries; }
+		const TArray<FRealtimeMeshRenderEntry>& GetStaticRenderEntries() const { return RenderLists->StaticRenderEntries; }
+		const TArray<FRealtimeMeshRenderEntry>& GetDynamicRenderEntries() const { return RenderLists->DynamicRenderEntries; }
+		const TArray<FRealtimeMeshRenderEntry>& GetRayTracingRenderEntries() const { return RenderLists->RayTracingRenderEntries; }
+		UE_DEPRECATED(5.8, "Unused by RMC. GetRayTracingRenderEntries has the same buffer sets, grouped.")
+		const TArray<int32>& GetRayTracingBufferSetIndices() const { return RenderLists->RayTracingBufferSetIndices; }
+		const TArray<int32>& GetActiveBufferSetIndices() const { return RenderLists->ActiveBufferSetIndices; }
 
 		void UpdateConfig(const FRealtimeMeshLODConfig& NewConfig);
 
 		void CreateBufferSetIfNotExists(const FRealtimeMeshBufferSetKey& BufferSetKey);
 		void RemoveBufferSet(const FRealtimeMeshBufferSetKey& BufferSetKey);
 
-		// Back-compat shims for callers still using the old "SectionGroup" names.
+		UE_DEPRECATED(5.8, "Use CreateBufferSetIfNotExists.")
 		void CreateSectionGroupIfNotExists(const FRealtimeMeshBufferSetKey& BufferSetKey) { CreateBufferSetIfNotExists(BufferSetKey); }
+		UE_DEPRECATED(5.8, "Use RemoveBufferSet.")
 		void RemoveSectionGroup(const FRealtimeMeshBufferSetKey& BufferSetKey) { RemoveBufferSet(BufferSetKey); }
 
-		// Section mutators (moved up from buffer set; the BS-level methods now
-		// forward here through their ParentLOD ref to preserve the existing
-		// builder task API). BufferSetIndex selects which buffer set the
-		// section reads from; INDEX_NONE means "leave the section unbound" —
-		// callers that go through the legacy BS-based API supply the BS's slot
-		// index here so existing flows work without modification.
+		// BufferSetIndex is the buffer set slot the section draws from; INDEX_NONE leaves it unbound.
 		void CreateSectionIfNotExists(const FRealtimeMeshSectionKey& SectionKey, int32 BufferSetIndex = INDEX_NONE);
 		void RemoveSection(const FRealtimeMeshSectionKey& SectionKey);
 
 #if RHI_RAYTRACING
+		UE_DEPRECATED(5.8, "Always null. Use the buffer sets' GetRayTracingGeometry.")
 		FRayTracingGeometry* GetStaticRayTracingGeometry() const;
 #endif
 
@@ -193,25 +148,28 @@ namespace RealtimeMesh
 		void RebuildBufferSetMap();
 		void RebuildSectionMap();
 
-		// Compacts the Section / BufferSet slots tombstoned during the batch (one
-		// pass each), remaps the touched-index sets to the new indices, and rebuilds
-		// the key maps once. Called at the top of UpdateCachedState so all subsequent
-		// passes walk fully-compacted arrays.
+		// The key maps for writing: a clone's are copied first.
+		FBufferSetMap& MutableBufferSetMap();
+		FSectionMap& MutableSectionMap();
+
+		// Builds SectionIndicesByBufferSet into Lists, from the slots.
+		void BuildSectionIndices(FRenderLists& Lists) const;
+		// Builds ActiveSectionIndicesByBufferSet into Lists, from SectionIndicesByBufferSet and the section draw masks.
+		void BuildActiveSectionIndices(FRenderLists& Lists) const;
+		// Builds the render entry lists into Lists, from the draw masks.
+		void BuildRenderEntries(FRenderLists& Lists) const;
+
+		// Removes slots tombstoned this batch, remaps touched indices and rebuilds the key maps.
+		// Runs first in UpdateCachedState.
 		void CompactPendingRemovals();
 
-		// Converts a section's BufferSetIndex (which stores the BS's slot index
-		// from its key) into the corresponding array index in BufferSets, or
-		// INDEX_NONE if no BS with that slot exists. Necessary because slot
-		// indices (typically CRC32 hashes of the SG name for legacy factories)
-		// are NOT the same as the array index unless the user assigned them
-		// that way explicitly.
+		// Maps a buffer set slot index (from its key, often a name hash) to its BufferSets array index,
+		// or INDEX_NONE. The two differ in general.
 		int32 BufferSetSlotToArrayIndex(int32 SlotIndex) const
 		{
 			if (SlotIndex == INDEX_NONE) return INDEX_NONE;
-			const uint32* ArrayIdx = BufferSetMap.Find(FRealtimeMeshBufferSetKey::Create(Key, SlotIndex));
+			const uint32* ArrayIdx = BufferSetMap->Find(FRealtimeMeshBufferSetKey::Create(Key, SlotIndex));
 			return ArrayIdx ? static_cast<int32>(*ArrayIdx) : INDEX_NONE;
 		}
-
-		friend class FRealtimeMeshActiveSectionIterator;
 	};
 }

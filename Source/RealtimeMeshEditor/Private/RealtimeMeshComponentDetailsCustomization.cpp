@@ -4,6 +4,10 @@
 #include "RealtimeMeshComponent.h"
 #include "RealtimeMesh.h"
 #include "RealtimeMeshSimple.h"
+#include "RealtimeMeshManaged.h"
+#include "Data/RealtimeMeshLOD.h"
+#include "Data/RealtimeMeshBufferSet.h"
+#include "Data/RealtimeMeshSection.h"
 #include "RealtimeMeshStaticMeshConverter.h"
 #include "Editor.h"
 #include "Widgets/SWindow.h"
@@ -26,6 +30,7 @@
 #include "Engine/StaticMesh.h"
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
+#include "ObjectTools.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
 #include "Framework/Notifications/NotificationManager.h"
@@ -52,10 +57,7 @@ void FRealtimeMeshComponentDetailsCustomization::CustomizeDetails(IDetailLayoutB
 		ComponentPtr = Cast<URealtimeMeshComponent>(ObjectsBeingCustomized[0].Get());
 	}
 
-	// Native-style details layout: each section is an IDetailGroup with
-	// NameContent/ValueContent rows. Looks and styles like the engine's own
-	// StaticMesh / Component panels — uniform alignment, hover, expand/collapse,
-	// no custom border or hand-built Slate grid.
+	// Each section is an IDetailGroup of name/value rows, so it looks like the engine's own panels.
 	IDetailCategoryBuilder& MeshStateCategory = DetailBuilder.EditCategory("Mesh Stats", LOCTEXT("MeshStatsCategory", "Mesh Stats"));
 
 	const auto AddRow = [this](IDetailGroup& Group, FName RowId, const FText& Label,
@@ -80,7 +82,6 @@ void FRealtimeMeshComponentDetailsCustomization::CustomizeDetails(IDetailLayoutB
 		];
 	};
 
-	// Component group (always shown).
 	IDetailGroup& ComponentGroup = MeshStateCategory.AddGroup(TEXT("Component"), LOCTEXT("ComponentGroup", "Component"), false, true);
 	AddRow(ComponentGroup, TEXT("MeshType"),     LOCTEXT("MeshTypeLabel",      "Mesh Type"),     &FRealtimeMeshComponentDetailsCustomization::GetMeshTypeText);
 	AddRow(ComponentGroup, TEXT("Bounds"),       LOCTEXT("BoundsLabel",        "Bounds"),        &FRealtimeMeshComponentDetailsCustomization::GetBoundsText);
@@ -88,9 +89,7 @@ void FRealtimeMeshComponentDetailsCustomization::CustomizeDetails(IDetailLayoutB
 	AddRow(ComponentGroup, TEXT("CastShadow"),   LOCTEXT("CastShadowLabel",    "Cast Shadow"),   &FRealtimeMeshComponentDetailsCustomization::GetCastShadowText);
 	AddRow(ComponentGroup, TEXT("Materials"),    LOCTEXT("MaterialSlotsLabel", "Materials"),     &FRealtimeMeshComponentDetailsCustomization::GetMaterialSlotsText);
 
-	// Geometry / Nanite groups are conditional on the current mesh state. Header
-	// visibility is bound so the group folds out of the layout when its rows don't
-	// apply — toggling Nanite on the mesh at runtime takes effect on next reselect.
+	// Geometry and Nanite groups hide when they don't apply; toggling Nanite shows up on next reselect.
 	IDetailGroup& GeometryGroup = MeshStateCategory.AddGroup(TEXT("Geometry"), LOCTEXT("GeometryGroup", "Geometry"), false, true);
 	GeometryGroup.HeaderRow().Visibility(TAttribute<EVisibility>::CreateRaw(this, &FRealtimeMeshComponentDetailsCustomization::GetStandardSectionVisibility));
 	const TAttribute<EVisibility> StandardVis = TAttribute<EVisibility>::CreateRaw(this, &FRealtimeMeshComponentDetailsCustomization::GetStandardSectionVisibility);
@@ -185,14 +184,13 @@ bool FRealtimeMeshComponentDetailsCustomization::IsNaniteActive() const
 	{
 		return false;
 	}
-	URealtimeMeshComponent* Component = ComponentPtr.Get();
-	URealtimeMeshSimple* RealtimeMeshSimple = Cast<URealtimeMeshSimple>(Component->GetRealtimeMesh());
-	if (!RealtimeMeshSimple)
+	URealtimeMeshManaged* ManagedMesh = Cast<URealtimeMeshManaged>(ComponentPtr->GetRealtimeMesh());
+	if (!ManagedMesh)
 	{
 		return false;
 	}
-	RealtimeMesh::FRealtimeMeshAccessContext LockContext(RealtimeMeshSimple->GetMesh()->GetContext());
-	return RealtimeMeshSimple->GetMeshData()->HasNaniteResources(LockContext);
+	RealtimeMesh::FRealtimeMeshAccessContext LockContext(ManagedMesh->GetMesh()->GetContext());
+	return ManagedMesh->GetManagedMeshData()->HasNaniteResources(LockContext);
 }
 
 EVisibility FRealtimeMeshComponentDetailsCustomization::GetNaniteSectionVisibility() const
@@ -217,18 +215,18 @@ FText FRealtimeMeshComponentDetailsCustomization::GetMeshTypeText() const
 	{
 		return LOCTEXT("NoMesh", "No Mesh");
 	}
-	if (Cast<URealtimeMeshSimple>(Mesh))
+	const FText ClassName = FText::FromString(Mesh->GetClass()->GetName());
+	if (Cast<URealtimeMeshManaged>(Mesh))
 	{
 		return IsNaniteActive()
-			? LOCTEXT("MeshTypeNanite",   "Nanite (RealtimeMeshSimple)")
-			: LOCTEXT("MeshTypeStandard", "Standard (RealtimeMeshSimple)");
+			? FText::Format(LOCTEXT("MeshTypeNanite",   "Nanite ({0})"), ClassName)
+			: FText::Format(LOCTEXT("MeshTypeStandard", "Standard ({0})"), ClassName);
 	}
-	return LOCTEXT("MeshTypeOther", "Custom URealtimeMesh");
+	return FText::Format(LOCTEXT("MeshTypeOther", "Custom ({0})"), ClassName);
 }
 
 namespace
 {
-	// Pretty-print a byte count as B / KB / MB.
 	FString FormatBytes(int64 Bytes)
 	{
 		if (Bytes <= 0)
@@ -249,27 +247,23 @@ namespace
 	}
 }
 
-// Resolve the active Nanite resource pointer (polymorphic). Returns nullptr if the component isn't
-// backed by a RealtimeMeshSimple with Nanite enabled — callers surface "N/A" in that case.
+// Returns nullptr unless the component is backed by a managed mesh with Nanite resources.
 static const RealtimeMesh::FRealtimeMeshNaniteEngineResources* ResolveNaniteResources(URealtimeMeshComponent* Component)
 {
 	if (!Component) { return nullptr; }
-	URealtimeMeshSimple* RealtimeMeshSimple = Cast<URealtimeMeshSimple>(Component->GetRealtimeMesh());
-	if (!RealtimeMeshSimple) { return nullptr; }
-	RealtimeMesh::FRealtimeMeshAccessContext LockContext(RealtimeMeshSimple->GetMesh()->GetContext());
-	const RealtimeMesh::FRealtimeMeshNaniteResources* NaniteResources = RealtimeMeshSimple->GetMeshData()->GetNaniteResources(LockContext);
+	URealtimeMeshManaged* ManagedMesh = Cast<URealtimeMeshManaged>(Component->GetRealtimeMesh());
+	if (!ManagedMesh) { return nullptr; }
+	RealtimeMesh::FRealtimeMeshAccessContext LockContext(ManagedMesh->GetMesh()->GetContext());
+	const RealtimeMesh::FRealtimeMeshNaniteResources* NaniteResources = ManagedMesh->GetManagedMeshData()->GetNaniteResources(LockContext);
 	if (!NaniteResources)
 	{
 		return nullptr;
 	}
-	// GetNaniteProvider() here resolves to the const overload, returning a const provider off the
-	// live, initialized managed-mesh instance — RuntimeResourceID / residency values are real.
 	return NaniteResources->GetNaniteProvider();
 }
 
-// Provision-array accessors that work across build tiers: on the fork the arrays are behind the provider's
-// const getters; on a stock engine they are plain fields on FResources. Identity scalars (NumRootPages,
-// NumInputTriangles, ...) are fields on both types, so those reads need no branch.
+// Array accessors across build tiers: provider getters on the fork, plain FResources fields on stock.
+// Scalars (NumRootPages, NumInputTriangles, ...) are fields on both.
 namespace
 {
 	using FNaniteResObj = RealtimeMesh::FRealtimeMeshNaniteEngineResources;
@@ -290,12 +284,12 @@ FText FRealtimeMeshComponentDetailsCustomization::GetLODCountText() const
 	{
 		return LOCTEXT("NoComponent", "N/A");
 	}
-	URealtimeMeshSimple* RealtimeMeshSimple = Cast<URealtimeMeshSimple>(ComponentPtr->GetRealtimeMesh());
-	if (!RealtimeMeshSimple)
+	URealtimeMeshManaged* ManagedMesh = Cast<URealtimeMeshManaged>(ComponentPtr->GetRealtimeMesh());
+	if (!ManagedMesh)
 	{
 		return LOCTEXT("NoMesh", "N/A");
 	}
-	return FText::AsNumber(RealtimeMeshSimple->GetLODs().Num());
+	return FText::AsNumber(ManagedMesh->GetLODs().Num());
 }
 
 FText FRealtimeMeshComponentDetailsCustomization::GetNaniteInputTrianglesText() const
@@ -341,8 +335,7 @@ FText FRealtimeMeshComponentDetailsCustomization::GetNaniteHierarchyDepthText() 
 	{
 		return LOCTEXT("NoNanite", "—");
 	}
-	// PageStreamingState.MaxHierarchyDepth is the deepest BVH path each page can
-	// reach; the deepest across all pages is the mesh's overall hierarchy depth.
+	// The mesh's depth is the max of each page's MaxHierarchyDepth.
 	uint8 MaxDepth = 0;
 	for (const ::Nanite::FPageStreamingState& Pss : NanitePageStatesView(R))
 	{
@@ -378,8 +371,7 @@ FText FRealtimeMeshComponentDetailsCustomization::GetNaniteStreamingDataText() c
 {
 	if (const RealtimeMesh::FRealtimeMeshNaniteEngineResources* R = ResolveNaniteResources(ComponentPtr.Get()))
 	{
-		// Sum BulkSize across streaming pages (indices >= NumRootPages); polymorphic, doesn't depend on
-		// the cooked FByteBulkData being present.
+		// Streaming pages are those at index >= NumRootPages; BulkSize doesn't need cooked bulk data.
 		const TConstArrayView<::Nanite::FPageStreamingState> Pages = NanitePageStatesView(R);
 		int64 StreamingBytes = 0;
 		for (int32 i = static_cast<int32>(R->NumRootPages); i < Pages.Num(); ++i)
@@ -403,8 +395,6 @@ FText FRealtimeMeshComponentDetailsCustomization::GetMaterialSlotsText() const
 	return FText::AsNumber(MaterialCount);
 }
 
-// Shared by GetVertexCountText/GetTriangleCountText, which differ only in the stream
-// key and the per-element divisor.
 FText FRealtimeMeshComponentDetailsCustomization::SumLOD0StreamElements(const FRealtimeMeshStreamKey& StreamKey, int32 Divisor) const
 {
 	if (!ComponentPtr.IsValid())
@@ -420,28 +410,52 @@ FText FRealtimeMeshComponentDetailsCustomization::SumLOD0StreamElements(const FR
 		return LOCTEXT("NoMesh", "N/A");
 	}
 
-	if (URealtimeMeshSimple* RealtimeMeshSimple = Cast<URealtimeMeshSimple>(Mesh))
+	// What the sections draw, so the same data counts the same in every managed mesh type.
+	if (URealtimeMeshManaged* ManagedMesh = Cast<URealtimeMeshManaged>(Mesh))
 	{
+		const bool bCountIndices = StreamKey == RealtimeMesh::FRealtimeMeshStreams::Triangles;
+		const TSharedRef<RealtimeMesh::FRealtimeMeshManaged> MeshData = ManagedMesh->GetManagedMeshData();
+		RealtimeMesh::FRealtimeMeshAccessContext LockContext(MeshData->GetContext());
+
 		int32 TotalElements = 0;
-		TArray<FRealtimeMeshLODKey> LODs = RealtimeMeshSimple->GetLODs();
-
-		// Only count LOD 0 for now
-		if (LODs.Num() > 0)
+		if (const RealtimeMesh::FRealtimeMeshLODPtr LOD = MeshData->GetNumLODs(LockContext) > 0 ? MeshData->GetLOD(LockContext, FRealtimeMeshLODKey(0)) : nullptr)
 		{
-			TArray<FRealtimeMeshBufferSetKey> SectionGroups = RealtimeMeshSimple->GetBufferSets(LODs[0]);
-
-			for (const FRealtimeMeshBufferSetKey& SectionGroupKey : SectionGroups)
+			for (const FRealtimeMeshBufferSetKey& BufferSetKey : LOD->GetBufferSetKeys(LockContext))
 			{
-				RealtimeMeshSimple->ProcessMesh(SectionGroupKey, [&](const RealtimeMesh::FRealtimeMeshStreamSet& StreamSet)
+				const RealtimeMesh::FRealtimeMeshBufferSetPtr BufferSet = MeshData->GetBufferSet(LockContext, BufferSetKey);
+				if (!BufferSet.IsValid())
 				{
-					if (const auto* Stream = StreamSet.Find(StreamKey))
+					continue;
+				}
+
+				// The union of the sections' ranges: they can overlap (several sections on one range) or leave gaps.
+				TArray<FIntPoint, TInlineAllocator<16>> Spans;
+				for (const FRealtimeMeshSectionKey& SectionKey : BufferSet->GetSectionKeys(LockContext))
+				{
+					if (const RealtimeMesh::FRealtimeMeshSectionPtr Section = BufferSet->GetSection(LockContext, SectionKey))
 					{
-						TotalElements += Stream->Num() / Divisor;
+						const FRealtimeMeshStreamRange Range = Section->GetStreamRange(LockContext);
+						if (bCountIndices ? Range.NumPrimitives(1) > 0 : Range.NumVertices() > 0)
+						{
+							Spans.Add(bCountIndices ? FIntPoint(Range.GetMinIndex(), Range.GetMaxIndex()) : FIntPoint(Range.GetMinVertex(), Range.GetMaxVertex()));
+						}
 					}
-				});
+				}
+				Spans.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.X < B.X; });
+				int32 NumCovered = 0;
+				int32 CoveredUpTo = TNumericLimits<int32>::Lowest();
+				for (const FIntPoint& Span : Spans)
+				{
+					const int32 First = FMath::Max(Span.X, CoveredUpTo + 1);
+					if (Span.Y >= First)
+					{
+						NumCovered += Span.Y - First + 1;
+						CoveredUpTo = Span.Y;
+					}
+				}
+				TotalElements += NumCovered / Divisor;
 			}
 		}
-
 		return FText::AsNumber(TotalElements);
 	}
 
@@ -514,7 +528,7 @@ FReply FRealtimeMeshComponentDetailsCustomization::OnCreateStaticMesh()
 	ConversionOptions.bWantsDistanceField = true;
 	ConversionOptions.bWantsMaterials = true;
 	ConversionOptions.MinLODIndex = 0;
-	ConversionOptions.MaxLODIndex = 0; // Just convert LOD 0 for now
+	ConversionOptions.MaxLODIndex = 0;
 
 	ERealtimeMeshOutcomePins Outcome;
 	URealtimeMeshStaticMeshConverter::CopyRealtimeMeshToStaticMesh(
@@ -543,6 +557,9 @@ FReply FRealtimeMeshComponentDetailsCustomization::OnCreateStaticMesh()
 	}
 	else
 	{
+		// Don't leave an empty asset behind.
+		ObjectTools::ForceDeleteObjects({ StaticMesh }, /*ShowConfirmation*/ false);
+
 		FNotificationInfo NotificationInfo(LOCTEXT("ConversionFailed", "Failed to convert RealtimeMesh to Static Mesh"));
 		NotificationInfo.ExpireDuration = 5.0f;
 		NotificationInfo.bUseLargeFont = false;
@@ -562,7 +579,8 @@ bool FRealtimeMeshComponentDetailsCustomization::IsCreateStaticMeshEnabled() con
 	URealtimeMeshComponent* Component = ComponentPtr.Get();
 	URealtimeMesh* RealtimeMesh = Component->GetRealtimeMesh();
 
-	return IsValid(RealtimeMesh);
+	// The conversion reads a Simple mesh's buffer sets.
+	return IsValid(RealtimeMesh) && RealtimeMesh->IsA<URealtimeMeshSimple>();
 }
 
 bool FRealtimeMeshComponentDetailsCustomization::ShowCreateStaticMeshDialog(FString& OutPackagePath, FString& OutAssetName) const
@@ -651,13 +669,9 @@ bool FRealtimeMeshComponentDetailsCustomization::ShowCreateStaticMeshDialog(FStr
 		.AutoWidth()
 		.Padding(4, 0)
 		[
+			// No OnClicked here either: installed below, with the confirmation flag.
 			SAssignNew(OkButton, SButton)
 			.Text(LOCTEXT("OK", "OK"))
-			.OnClicked_Lambda([&DialogWindow]() -> FReply
-			{
-				DialogWindow->RequestDestroyWindow();
-				return FReply::Handled();
-			})
 		]
 		+ SHorizontalBox::Slot()
 		.AutoWidth()
@@ -684,19 +698,18 @@ bool FRealtimeMeshComponentDetailsCustomization::ShowCreateStaticMeshDialog(FStr
 
 	DialogWindow->SetContent(FullContent);
 
-	// bUserConfirmed defaults to true: closing the dialog via the window's X (rather than
-	// Cancel) is intentionally treated as OK/confirm. Do not change this to default-false.
-	bool bUserConfirmed = true;
+	// Only OK confirms; Cancel and the window's close button don't.
+	bool bUserConfirmed = false;
 
-	DialogWindow->SetOnWindowClosed(FOnWindowClosed::CreateLambda([&bUserConfirmed](const TSharedRef<SWindow>& Window)
+	OkButton->SetOnClicked(FOnClicked::CreateLambda([&DialogWindow, &bUserConfirmed]() -> FReply
 	{
-		// Intentional no-op: closing via the window's X leaves bUserConfirmed at its
-		// default of true (see note above).
+		bUserConfirmed = true;
+		DialogWindow->RequestDestroyWindow();
+		return FReply::Handled();
 	}));
 
-	CancelButton->SetOnClicked(FOnClicked::CreateLambda([&DialogWindow, &bUserConfirmed]() -> FReply
+	CancelButton->SetOnClicked(FOnClicked::CreateLambda([&DialogWindow]() -> FReply
 	{
-		bUserConfirmed = false;
 		DialogWindow->RequestDestroyWindow();
 		return FReply::Handled();
 	}));

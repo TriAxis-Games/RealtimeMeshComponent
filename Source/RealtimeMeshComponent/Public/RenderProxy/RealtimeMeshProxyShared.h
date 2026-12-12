@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
+// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #pragma once
 
@@ -16,10 +16,10 @@ namespace RealtimeMesh
 		DrawDynamic = 0x2,
 		DrawMainPass = 0x4,
 		DrawShadowPass = 0x8,
-		DrawDepthPass = 0x10,
+		DrawDepthPass UE_DEPRECATED(5.8, "Never set or read; nothing replaces it.") = 0x10,
 
 		RayTracing = 0x20,
-		DynamicRayTracing = 0x40,
+		DynamicRayTracing UE_DEPRECATED(5.8, "Never set or read; the scene proxy decides whether a mesh is ray traced statically.") = 0x40,
 		
 		DrawPassMask = DrawStatic | DrawDynamic,
 	};
@@ -52,11 +52,16 @@ namespace RealtimeMesh
 
 		FORCEINLINE bool ShouldRender() const { return MaskValue != ERealtimeMeshDrawMask::None; }
 		FORCEINLINE bool ShouldRenderStaticPath() const { return ShouldRender() && ShouldRenderMainPass() && IsStaticSection(); }
-		FORCEINLINE bool ShouldRenderDynamicPath() const { return ShouldRender() && ShouldRenderMainPass() && !IsStaticSection(); }
+		// Not !IsStaticSection(): a LOD's mask combines its buffer sets', and a LOD with both kinds draws on both paths.
+		FORCEINLINE bool ShouldRenderDynamicPath() const { return ShouldRender() && ShouldRenderMainPass() && IsSet(ERealtimeMeshDrawMask::DrawDynamic); }
 		FORCEINLINE bool ShouldRenderShadow() const { return ShouldRender() && EnumHasAllFlags(MaskValue, ERealtimeMeshDrawMask::DrawShadowPass); }
+		// Whether static (dynamic) path batches draw anything: sections in the main pass, or only casting shadows.
+		FORCEINLINE bool DrawsStaticBatches() const { return IsStaticSection() && (ShouldRenderMainPass() || ShouldRenderShadow()); }
+		FORCEINLINE bool DrawsDynamicBatches() const { return IsSet(ERealtimeMeshDrawMask::DrawDynamic) && (ShouldRenderMainPass() || ShouldRenderShadow()); }
 
 		FORCEINLINE bool ShouldRenderInRayTracing() const { return ShouldRender() && ShouldRenderMainPass() && EnumHasAllFlags(MaskValue, ERealtimeMeshDrawMask::RayTracing); }
-		FORCEINLINE bool CanRenderInStaticRayTracing() const { return ShouldRenderInRayTracing() && !EnumHasAllFlags(MaskValue, ERealtimeMeshDrawMask::DynamicRayTracing);}
+		UE_DEPRECATED(5.8, "Always false. Use ShouldRenderInRayTracing.")
+		FORCEINLINE bool CanRenderInStaticRayTracing() const { return false; }
 
 		FORCEINLINE bool operator==(const FRealtimeMeshDrawMask& Other) const { return MaskValue == Other.MaskValue; }
 		FORCEINLINE bool operator!=(const FRealtimeMeshDrawMask& Other) const { return MaskValue != Other.MaskValue; }
@@ -76,7 +81,7 @@ namespace RealtimeMesh
 		}
 	};
 
-	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshBatchCreationParams
+	struct UE_DEPRECATED(5.8, "Nothing takes these parameters: the scene proxy builds its mesh batches itself (FRealtimeMeshComponentSceneProxy::BuildMeshBatch).") REALTIMEMESHCOMPONENT_API FRealtimeMeshBatchCreationParams
 	{
 		TFunction<void(const TSharedRef<FRenderResource>&)> ResourceSubmitter;
 		TFunction<FMeshBatch&()> BatchAllocator;

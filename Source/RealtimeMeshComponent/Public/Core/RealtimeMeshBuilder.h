@@ -9,8 +9,6 @@
 #include <type_traits>
 
 
-struct FRealtimeMeshSimpleMeshData;
-
 // ReSharper disable CppMemberFunctionMayBeConst
 namespace RealtimeMesh
 {
@@ -22,11 +20,7 @@ namespace RealtimeMesh
 		using QualifiedType = InType;
 		using QualifiedElementType = typename TCopyQualifiersFromTo<InType, ElementType>::Type;
 
-#if RMC_ENGINE_ABOVE_5_7
 		static constexpr bool IsConst = std::is_const_v<InType>;
-#else
-		static constexpr bool IsConst = TIsConst<InType>::Value;
-#endif
 		static constexpr bool IsVoid = std::is_same_v<Type, void>;
 		static constexpr int32 NumElements = FRealtimeMeshBufferTypeTraits<Type>::NumElements;
 
@@ -38,7 +32,7 @@ namespace RealtimeMesh
 	};
 
 	
-	/* This implementation supports a static element conversion */
+	/* Statically typed conversion between access and buffer types. */
 	template<typename InAccessType, typename InBufferType, bool bAllowSubstreamAccess>
 	struct TRealtimeMeshStreamDataAccessor
 	{
@@ -72,8 +66,6 @@ namespace RealtimeMesh
 		static TContext InitializeContext(typename TCopyQualifiersFromTo<InAccessType, FRealtimeMeshStream>::Type& Stream, int32 ElementOffset)
 		{
 			checkf(Stream.GetLayout().GetElementType() == GetRealtimeMeshBufferLayout<BufferType>().GetElementType(), TEXT("Supplied stream not correct format for builder."));
-			checkf(AccessTypeTraits::template IsConvertibleTo<BufferType>(), TEXT("Conversion handler for this type is not implemented."));
-			checkf(BufferTypeTraits::template IsConvertibleTo<AccessType>(), TEXT("Conversion handler for this type is not implemented."));
 			
 			if constexpr (bAllowSubstreamAccess)
 			{
@@ -117,12 +109,12 @@ namespace RealtimeMesh
 		{
 			if constexpr (bAllowSubstreamAccess)
 			{
-				BufferElementType StreamData = *reinterpret_cast<BufferElementType*>(Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset + Context.Stream.GetElementStride() * ElementIndex);
+				BufferElementType StreamData = *reinterpret_cast<const BufferElementType*>(Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset + Context.Stream.GetElementStride() * ElementIndex);
 				return ConvertRealtimeMeshType<BufferElementType, AccessElementType>(StreamData);
 			}
 			else
 			{
-				BufferElementType StreamData = *reinterpret_cast<BufferElementType*>(Context.Stream.GetDataRawAtVertex(Index) + Context.Stream.GetElementStride() * ElementIndex);
+				BufferElementType StreamData = *reinterpret_cast<const BufferElementType*>(Context.Stream.GetDataRawAtVertex(Index) + Context.Stream.GetElementStride() * ElementIndex);
 				return ConvertRealtimeMeshType<BufferElementType, AccessElementType>(StreamData);				
 			}
 		}
@@ -141,7 +133,7 @@ namespace RealtimeMesh
 		}
 	};
 	
-	/* This implementation supports a direct read only of the same type */
+	/* Access type matches buffer type: direct reads/writes, no conversion. */
 	template<typename InStreamType, bool bAllowSubstreamAccess>
 	struct TRealtimeMeshStreamDataAccessor<InStreamType, InStreamType, bAllowSubstreamAccess>
 	{
@@ -224,7 +216,7 @@ namespace RealtimeMesh
 		}
 	};
 	
-	/* This implementation supports a dynamic conversion from the unknown stream type */
+	/* Runtime conversion from a stream whose type is only known at runtime. */
 	template<typename InAccessType, bool bAllowSubstreamAccess>
 	struct TRealtimeMeshStreamDataAccessor<InAccessType, void, bAllowSubstreamAccess>
 	{
@@ -234,21 +226,23 @@ namespace RealtimeMesh
 		using AccessElementType = typename AccessTypeTraits::ElementType;
 		
 		static_assert(!AccessTypeTraits::IsVoid, "AccessType cannot be void.");
+
+		// Rows can be copied as raw bytes when the stream holds exactly the access type.
+		static constexpr bool bCanAccessDirectly = sizeof(AccessType) == AccessTypeTraits::NumElements * sizeof(AccessElementType);
 		
-		// The converters are stored by value (a snapshot copied out under the registry read lock in
-		// InitializeContext) rather than as references into the global map. A reference would dangle
-		// if a concurrent Register/Unregister rehashed the map while this context is still live.
 		struct TContextWithoutSubstream
 		{
 			typename TCopyQualifiersFromTo<InAccessType, FRealtimeMeshStream>::Type& Stream;
-			FRealtimeMeshElementConverters ReadConverters;
-			FRealtimeMeshElementConverters WriteConverters;
+			FRealtimeMeshElementConverterHandle ReadConverter;
+			FRealtimeMeshElementConverterHandle WriteConverter;
+			bool bDirectAccess;
 		};
 		struct TContextWithSubstream
 		{
 			typename TCopyQualifiersFromTo<InAccessType, FRealtimeMeshStream>::Type& Stream;
-			FRealtimeMeshElementConverters ReadConverters;
-			FRealtimeMeshElementConverters WriteConverters;
+			FRealtimeMeshElementConverterHandle ReadConverter;
+			FRealtimeMeshElementConverterHandle WriteConverter;
+			bool bDirectAccess;
 			int32 ElementOffset;
 		};
 
@@ -256,23 +250,16 @@ namespace RealtimeMesh
 		
 		static TContext InitializeContext(typename TCopyQualifiersFromTo<InAccessType, FRealtimeMeshStream>::Type& Stream, int32 ElementOffset)
 		{			
-			const FRealtimeMeshBufferLayout StreamLayout = Stream.GetLayout();
-			const FRealtimeMeshBufferLayout AccessLayout = GetRealtimeMeshBufferLayout<AccessType>();
-			
-			const FRealtimeMeshElementType StreamElementTypeDef = StreamLayout.GetElementType();
-			const FRealtimeMeshElementType AccessElementTypeDef = AccessLayout.GetElementType();
+			const FRealtimeMeshElementType StreamElementTypeDef = Stream.GetLayout().GetElementType();
+			const FRealtimeMeshElementType AccessElementTypeDef = GetRealtimeMeshBufferLayout<AccessType>().GetElementType();
 
-			check(FRealtimeMeshTypeConversionUtilities::CanConvert(StreamElementTypeDef, AccessElementTypeDef));
-			check(FRealtimeMeshTypeConversionUtilities::CanConvert(AccessElementTypeDef, StreamElementTypeDef));
-			
-			// Snapshot the read/write converters by value while the registry read lock is held, so the
-			// context owns copies rather than references that could dangle on a concurrent map rehash.
-			TOptional<FRealtimeMeshElementConverters> ReadConverters;
-			TOptional<FRealtimeMeshElementConverters> WriteConverters;
-			FRealtimeMeshTypeConversionUtilities::ProcessTypeConverter(StreamElementTypeDef, AccessElementTypeDef,
-				[&](const FRealtimeMeshElementConverters& Converters) { ReadConverters.Emplace(Converters); });
-			FRealtimeMeshTypeConversionUtilities::ProcessTypeConverter(AccessElementTypeDef, StreamElementTypeDef,
-				[&](const FRealtimeMeshElementConverters& Converters) { WriteConverters.Emplace(Converters); });
+			FRealtimeMeshElementConverterHandle ReadConverter = FRealtimeMeshTypeConversionUtilities::FindTypeConverter(StreamElementTypeDef, AccessElementTypeDef);
+			FRealtimeMeshElementConverterHandle WriteConverter = FRealtimeMeshTypeConversionUtilities::FindTypeConverter(AccessElementTypeDef, StreamElementTypeDef);
+			check(ReadConverter.IsValid());
+			check(WriteConverter.IsValid());
+
+			const bool bDirectAccess = bCanAccessDirectly && ReadConverter.IsIdentity() && WriteConverter.IsIdentity()
+				&& Stream.GetElementStride() == static_cast<int32>(sizeof(AccessElementType));
 
 			if constexpr (bAllowSubstreamAccess)
 			{
@@ -280,8 +267,9 @@ namespace RealtimeMesh
 				return TContext
 				{
 					Stream,
-					ReadConverters.GetValue(),
-					WriteConverters.GetValue(),
+					MoveTemp(ReadConverter),
+					MoveTemp(WriteConverter),
+					bDirectAccess,
 					ElementOffset * Stream.GetElementStride()
 				};
 			}
@@ -291,53 +279,60 @@ namespace RealtimeMesh
 				return TContext
 				{
 					Stream,
-					ReadConverters.GetValue(),
-					WriteConverters.GetValue()
+					MoveTemp(ReadConverter),
+					MoveTemp(WriteConverter),
+					bDirectAccess
 				};
+			}
+		}
+
+		static FORCEINLINE auto* GetRowPtr(const TContext& Context, int32 Index)
+		{
+			if constexpr (bAllowSubstreamAccess)
+			{
+				return Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset;
+			}
+			else
+			{
+				return Context.Stream.GetDataRawAtVertex(Index);
 			}
 		}
 		
 		static AccessType GetBufferValue(const TContext& Context, int32 Index)
 		{
-			if constexpr (bAllowSubstreamAccess)
+			const void* DataPtr = GetRowPtr(Context, Index);
+			TTypeCompatibleBytes<AccessType> Result;
+			if constexpr (bCanAccessDirectly)
 			{
-				const void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset;
-				TTypeCompatibleBytes<AccessType> Result;
-				Context.ReadConverters.ConvertContiguousArray(DataPtr, &Result, AccessTypeTraits::NumElements);
-				return *Result.GetTypedPtr();
+				if (Context.bDirectAccess)
+				{
+					FMemory::Memcpy(&Result, DataPtr, sizeof(AccessType));
+					return *Result.GetTypedPtr();
+				}
 			}
-			else
-			{
-				const void* DataPtr = Context.Stream.GetDataRawAtVertex(Index);
-				TTypeCompatibleBytes<AccessType> Result;
-				Context.ReadConverters.ConvertContiguousArray(DataPtr, &Result, AccessTypeTraits::NumElements);
-				return *Result.GetTypedPtr();	
-			}
+			Context.ReadConverter.ConvertContiguousArray(DataPtr, &Result, AccessTypeTraits::NumElements);
+			return *Result.GetTypedPtr();
 		}
 		static void SetBufferValue(const TContext& Context, int32 Index, const AccessType& InValue)
 		{
-			if constexpr (bAllowSubstreamAccess)
+			void* DataPtr = GetRowPtr(Context, Index);
+			if constexpr (bCanAccessDirectly)
 			{
-				void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset;
-				Context.WriteConverters.ConvertContiguousArray(&InValue, DataPtr, AccessTypeTraits::NumElements);
+				if (Context.bDirectAccess)
+				{
+					FMemory::Memcpy(DataPtr, &InValue, sizeof(AccessType));
+					return;
+				}
 			}
-			else
-			{
-				void* DataPtr = Context.Stream.GetDataRawAtVertex(Index);
-				Context.WriteConverters.ConvertContiguousArray(&InValue, DataPtr, AccessTypeTraits::NumElements);
-			}
+			Context.WriteConverter.ConvertContiguousArray(&InValue, DataPtr, AccessTypeTraits::NumElements);
 		}
-		// Whole-span contiguous write fast path. When the access covers complete, tightly-packed rows
-		// (no substream offset, tightly-packed source rows, and a stream stride equal to the element stride
-		// times the element count) the source span already matches the destination layout, so a single
-		// contiguous conversion of every element replaces one indirect converter call per row. Returns
-		// false when the layout doesn't allow it, leaving the caller to fall back to the per-row path.
+		// Converts the whole span in one call when source and destination rows are tightly packed with no
+		// substream offset. Returns false otherwise; the caller then falls back to per-row conversion.
 		static bool SetBufferRange(const TContext& Context, int32 StartIndex, const AccessType* Elements, int32 Count)
 		{
 			constexpr uint32 NumElements = AccessTypeTraits::NumElements;
 
-			// The source AccessType array must be tightly packed for a contiguous element walk to be valid.
-			if constexpr (sizeof(AccessType) != NumElements * sizeof(AccessElementType))
+			if constexpr (!bCanAccessDirectly)
 			{
 				return false;
 			}
@@ -351,44 +346,46 @@ namespace RealtimeMesh
 					}
 				}
 
-				// Destination rows must be tightly packed (no inter-row padding, exactly NumElements each).
 				if (Context.Stream.GetStride() != Context.Stream.GetElementStride() * static_cast<int32>(NumElements))
 				{
 					return false;
 				}
 
-				Context.WriteConverters.ConvertContiguousArray(Elements, Context.Stream.GetDataRawAtVertex(StartIndex), NumElements * static_cast<uint32>(Count));
+				if (Context.bDirectAccess)
+				{
+					FMemory::Memcpy(Context.Stream.GetDataRawAtVertex(StartIndex), Elements, sizeof(AccessType) * static_cast<SIZE_T>(Count));
+				}
+				else
+				{
+					Context.WriteConverter.ConvertContiguousArray(Elements, Context.Stream.GetDataRawAtVertex(StartIndex), NumElements * static_cast<uint32>(Count));
+				}
 				return true;
 			}
 		}
 		static AccessElementType GetElementValue(const TContext& Context, int32 Index, int32 ElementIndex)
 		{
-			if constexpr (bAllowSubstreamAccess)
+			const void* DataPtr = GetRowPtr(Context, Index) + Context.Stream.GetElementStride() * ElementIndex;
+			TTypeCompatibleBytes<AccessElementType> Result;
+			if (Context.bDirectAccess)
 			{
-				const void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset + Context.Stream.GetElementStride() * ElementIndex;
-				TTypeCompatibleBytes<AccessElementType> Result;
-				Context.ReadConverters.ConvertSingleElement(DataPtr, &Result);
-				return *Result.GetTypedPtr();
+				FMemory::Memcpy(&Result, DataPtr, sizeof(AccessElementType));
 			}
 			else
 			{
-				const void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.Stream.GetElementStride() * ElementIndex;
-				TTypeCompatibleBytes<AccessElementType> Result;
-				Context.ReadConverters.ConvertSingleElement(DataPtr, &Result);
-				return *Result.GetTypedPtr();
+				Context.ReadConverter.ConvertSingleElement(DataPtr, &Result);
 			}
+			return *Result.GetTypedPtr();
 		}
 		static void SetElementValue(const TContext& Context, int32 Index, int32 ElementIndex, const AccessElementType& InValue)
 		{
-			if constexpr (bAllowSubstreamAccess)
+			void* DataPtr = GetRowPtr(Context, Index) + Context.Stream.GetElementStride() * ElementIndex;
+			if (Context.bDirectAccess)
 			{
-				void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.ElementOffset + Context.Stream.GetElementStride() * ElementIndex;
-				Context.WriteConverters.ConvertSingleElement(&InValue, DataPtr);
+				FMemory::Memcpy(DataPtr, &InValue, sizeof(AccessElementType));
 			}
 			else
 			{
-				void* DataPtr = Context.Stream.GetDataRawAtVertex(Index) + Context.Stream.GetElementStride() * ElementIndex;
-				Context.WriteConverters.ConvertSingleElement(&InValue, DataPtr);
+				Context.WriteConverter.ConvertSingleElement(&InValue, DataPtr);
 			}
 		}
 	};
@@ -398,7 +395,9 @@ namespace RealtimeMesh
 	
 	
 	
-	template<typename InAccessType, typename InBufferType, bool bAllowSubstreamAccess = false>
+	// InContextAccessType is the access type of the builder the accessor reads through; it differs
+	// from InAccessType when a builder hands out a read-only accessor (InAccessType const).
+	template<typename InAccessType, typename InBufferType, bool bAllowSubstreamAccess = false, typename InContextAccessType = InAccessType>
 	struct TRealtimeMeshElementAccessor
 	{	
 		using SizeType = FRealtimeMeshStream::SizeType;
@@ -416,7 +415,7 @@ namespace RealtimeMesh
 		static constexpr bool IsSingleElement = NumElements == 1;
 		static constexpr bool IsWritable = !AccessTypeTraits::IsConst;
 
-		using StreamDataAccessor = TRealtimeMeshStreamDataAccessor<InAccessType, InBufferType, bAllowSubstreamAccess>;
+		using StreamDataAccessor = TRealtimeMeshStreamDataAccessor<InContextAccessType, InBufferType, bAllowSubstreamAccess>;
 
 		template<typename RetVal, typename Dummy>
 		using TEnableIfWritable = std::enable_if_t<sizeof(Dummy) && IsWritable, RetVal>;
@@ -431,7 +430,8 @@ namespace RealtimeMesh
 			: Context(InContext)
 			, RowIndex(InRowIndex)
 			, ElementIdx(InElementIndex)
-		{			
+		{
+			checkSlow(InElementIndex >= 0 && InElementIndex < NumElements);
 		}
 
 		AccessElementType GetValue() const
@@ -497,7 +497,7 @@ namespace RealtimeMesh
 #undef DEFINE_BINARY_OPERATOR_VARIATIONS
 	};
 	
-	template<typename InAccessType, typename InBufferType, bool bAllowSubstreamAccess = false>
+	template<typename InAccessType, typename InBufferType, bool bAllowSubstreamAccess = false, typename InContextAccessType = InAccessType>
 	struct TRealtimeMeshIndexedBufferAccessor
 	{
 	public:
@@ -516,13 +516,13 @@ namespace RealtimeMesh
 		static constexpr bool IsSingleElement = NumElements == 1;
 		static constexpr bool IsWritable = !AccessTypeTraits::IsConst;
 
-		using StreamDataAccessor = TRealtimeMeshStreamDataAccessor<InAccessType, InBufferType, bAllowSubstreamAccess>;
+		using StreamDataAccessor = TRealtimeMeshStreamDataAccessor<InContextAccessType, InBufferType, bAllowSubstreamAccess>;
 
 		template<typename RetVal, typename Dummy>
 		using TEnableIfWritable = std::enable_if_t<sizeof(Dummy) && IsWritable, RetVal>;
 
-		using ElementAccessor = TRealtimeMeshElementAccessor<InAccessType, InBufferType, bAllowSubstreamAccess>;
-		using ConstElementAccessor = TRealtimeMeshElementAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess>;
+		using ElementAccessor = TRealtimeMeshElementAccessor<InAccessType, InBufferType, bAllowSubstreamAccess, InContextAccessType>;
+		using ConstElementAccessor = TRealtimeMeshElementAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess, InContextAccessType>;
 		
 	protected:
 		const typename StreamDataAccessor::TContext& Context;
@@ -589,7 +589,8 @@ namespace RealtimeMesh
 		template <typename U = AccessType>
 		FORCEINLINE TEnableIfWritable<TRealtimeMeshIndexedBufferAccessor&, U> SetRange(SizeType StartElementIdx, TArrayView<const AccessElementType> Elements)
 		{
-			// Clamp to available space to prevent writing past the end of the row
+			checkSlow(StartElementIdx >= 0 && StartElementIdx <= NumElements);
+			// Clamp so we never write past the end of the row.
 			const int32 NumElementsToCopy = FMath::Min(Elements.Num(), NumElements - StartElementIdx);
 			for (int32 ElementIdx = 0; ElementIdx < NumElementsToCopy; ++ElementIdx)
 			{
@@ -697,12 +698,11 @@ namespace RealtimeMesh
 		using TEnableIfWritable = std::enable_if_t<sizeof(Dummy) && IsWritable, RetVal>;
 
 		using ElementAccessor = TRealtimeMeshElementAccessor<InAccessType, InBufferType, bAllowSubstreamAccess>;
-		using ConstElementAccessor = TRealtimeMeshElementAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess>;
+		using ConstElementAccessor = TRealtimeMeshElementAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess, InAccessType>;
 
 		using RowAccessor = TRealtimeMeshIndexedBufferAccessor<InAccessType, InBufferType, bAllowSubstreamAccess>;
-		using ConstRowAccessor = TRealtimeMeshIndexedBufferAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess>;
+		using ConstRowAccessor = TRealtimeMeshIndexedBufferAccessor<const InAccessType, InBufferType, bAllowSubstreamAccess, InAccessType>;
 	protected:
-		// Underlying data stream we're responsible for, as well as any conversion that needs to happen
 		typename StreamDataAccessor::TContext Context;
 
 	public:
@@ -816,6 +816,7 @@ namespace RealtimeMesh
 
 		FORCEINLINE AccessElementType GetElementValue(SizeType Index, SizeType ElementIdx) const
 		{
+			checkSlow(ElementIdx >= 0 && ElementIdx < NumElements);
 			return StreamDataAccessor::GetElementValue(Context, Index, ElementIdx);
 		}
 		
@@ -914,8 +915,12 @@ namespace RealtimeMesh
 		template <typename GeneratorFunc>
 		FORCEINLINE TEnableIfWritable<void, GeneratorFunc> SetElementGenerator(int32 StartIndex, int32 Count, int32 ElementIndex, GeneratorFunc Generator)
 		{
-			RangeCheck(StartIndex + Count - 1);
 			ElementCheck(ElementIndex);
+			if (Count <= 0)
+			{
+				return;
+			}
+			RangeCheck(StartIndex + Count - 1);
 			for (int32 Index = 0; Index < Count; Index++)
 			{
 				Edit(StartIndex + Index).SetElement(ElementIndex, Generator(Index, StartIndex + Index));
@@ -925,13 +930,13 @@ namespace RealtimeMesh
 		template <typename U = AccessType>
 		FORCEINLINE TEnableIfWritable<void, U> SetRange(int32 StartIndex, TArrayView<const AccessType> Elements)
 		{
+			if (Elements.Num() == 0)
+			{
+				return;
+			}
 			RangeCheck(StartIndex + Elements.Num() - 1);
 
-			// Identity fast path: when the access type is bit-identical to the buffer
-			// type (no conversion) and each row is exactly one AccessType (stride check
-			// rules out a wider stream / substream offset), the source view is already
-			// in the destination's memory layout, so bulk-copy it in one memcpy instead
-			// of a per-row conversion loop.
+			// Same type and one AccessType per row (the stride check rules out substreams): single memcpy.
 			if constexpr (std::is_same_v<InAccessType, InBufferType>)
 			{
 				if (Context.Stream.GetStride() == sizeof(AccessType))
@@ -942,8 +947,6 @@ namespace RealtimeMesh
 			}
 			else if constexpr (std::is_same_v<InBufferType, void>)
 			{
-				// Runtime-typed (void-buffer) builder: when the access covers whole, tightly-packed rows,
-				// convert the entire span in a single contiguous conversion instead of a per-row converter call.
 				if (StreamDataAccessor::SetBufferRange(Context, StartIndex, Elements.GetData(), Elements.Num()))
 				{
 					return;
@@ -977,6 +980,10 @@ namespace RealtimeMesh
 		template <typename GeneratorFunc>
 		FORCEINLINE TEnableIfWritable<void, GeneratorFunc> SetGenerator(int32 StartIndex, int32 Count, GeneratorFunc Generator)
 		{
+			if (Count <= 0)
+			{
+				return;
+			}
 			RangeCheck(StartIndex + Count - 1);
 			for (int32 Index = 0; Index < Count; Index++)
 			{
@@ -1052,21 +1059,18 @@ namespace RealtimeMesh
 	
 
 	/**
-	 * Implements a helper class for building normal realtime mesh data. This is specialized towards the needs of the FLocalVertexFactory
-	 * If you implement a custom vertex factory you may want to build your own builder structure, possibly less generic than this one
-	 * to accomplish the same goals.
-	 * The building blocks of this builder are reusable in other tools
+	 * Builder for standard mesh data, laid out for FLocalVertexFactory. Custom vertex factories may want
+	 * their own builder built from the same stream-builder pieces.
+	 * Compile-time typed only; for runtime layouts use FRealtimeMeshDynamicBuilder.
 	 * @tparam IndexType Type used for an individual index, usually uint16 or uint32 for 16 or 32 bit indices respectively
 	 * @tparam TangentElementType Type used for a single tangent, usually FPackedNormal or FPackedRGBA16N
 	 * @tparam TexCoordElementType Type used for a single tex coord, usually FVector2f or FVector2DHalf
 	 * @tparam NumTexCoords Number of texture coordinates to use, supported values are between 1 and 8
-	 * @tparam PolyGroupIndexType Type used to index the polygroup, usually a uint8, but larger values can be used for more polygroups
+	 * @tparam PolyGroupIndexType Type used to index the polygroup, usually uint16, or uint32 for more polygroups
 	 */
 	template <typename IndexType = uint32, typename TangentElementType = FPackedNormal, typename TexCoordElementType = FVector2DHalf, int32 NumTexCoords = 1, typename PolyGroupIndexType = uint16>
 	struct TRealtimeMeshBuilderLocal
 	{
-		// This template is compile-time-typed only. For runtime-determined layout
-		// (the format isn't known until enable-time), use FRealtimeMeshDynamicBuilder.
 		static_assert(!std::is_void_v<IndexType>, "TRealtimeMeshBuilderLocal requires a concrete IndexType. For runtime layout, use FRealtimeMeshDynamicBuilder.");
 		static_assert(!std::is_void_v<TangentElementType>, "TRealtimeMeshBuilderLocal requires a concrete TangentElementType. For runtime layout, use FRealtimeMeshDynamicBuilder.");
 		static_assert(!std::is_void_v<TexCoordElementType>, "TRealtimeMeshBuilderLocal requires a concrete TexCoordElementType. For runtime layout, use FRealtimeMeshDynamicBuilder.");
@@ -1106,12 +1110,8 @@ namespace RealtimeMesh
 		TOptional<PolyGroupStreamBuilder> TrianglePolyGroups;
 		TOptional<PolyGroupStreamBuilder> DepthOnlyTrianglePolyGroups;
 
-		// Per-pool stream linkages owned by this builder. They keep the streams in
-		// each pool size-locked while this builder exists; on builder destruction
-		// the linkages' destructors unlink every member stream. (Linkage is
-		// non-copyable/non-movable, which transitively makes this builder
-		// non-copyable/non-movable — fine, since all existing callsites use
-		// stack-scoped or TUniquePtr-held builders.)
+		// Keep each pool's streams size-locked for the builder's lifetime (unlinked on destruction).
+		// Linkages are non-movable, so the builder is too.
 		FRealtimeMeshStreamLinkage VerticesLinkage;
 		FRealtimeMeshStreamLinkage TrianglesLinkage;
 		FRealtimeMeshStreamLinkage DepthOnlyTrianglesLinkage;
@@ -1122,15 +1122,39 @@ namespace RealtimeMesh
 		{			
 			if (auto* ExistingStream = Streams.Find(StreamKey))
 			{
-				if constexpr (std::is_same_v<AccessLayout, DataLayout>)
+				const FRealtimeMeshStreamSchema* Schema = FRealtimeMeshStreamSchema::Find(StreamKey);
+				if (Schema && Schema->Domain == ERealtimeMeshStreamRowDomain::TriangleIndices)
 				{
-					// Make sure the desired format matches the format as they should all be equivalent
+					// One index per row is laid out as the three per row the builder accesses.
+					FRealtimeMeshStreamSchema::NormalizeTriangleIndices(*ExistingStream);
+				}
+				if constexpr (!std::is_void_v<DataLayout>)
+				{
+					// A layout valid for the key but in another element type is converted to the
+					// builder's own type when a converter exists; otherwise it is left as it is and
+					// the checks below fail.
+					const FRealtimeMeshElementType BuilderType = GetRealtimeMeshBufferLayout<DataLayout>().GetElementType();
+					const FRealtimeMeshElementType StoredType = ExistingStream->GetLayout().GetElementType();
+					if (StoredType != BuilderType && Schema && Schema->AcceptsLayout(ExistingStream->GetLayout())
+						&& FRealtimeMeshTypeConversionUtilities::CanConvert(StoredType, BuilderType))
+					{
+						ExistingStream->ConvertTo(FRealtimeMeshBufferLayout(BuilderType, ExistingStream->GetNumElements()));
+					}
+				}
+
+				if constexpr (bAllowSubstreamAccess && !std::is_void_v<DataLayout>)
+				{
+					// The stream may carry more elements than the builder accesses (e.g. extra tex coord channels).
+					check(ExistingStream->GetLayout().GetElementType() == GetRealtimeMeshBufferLayout<DataLayout>().GetElementType());
+					check(ExistingStream->GetNumElements() >= GetRealtimeMeshBufferLayout<DataLayout>().GetNumElements());
+				}
+				else if constexpr (std::is_same_v<AccessLayout, DataLayout>)
+				{
 					check(GetRealtimeMeshBufferLayout<AccessLayout>() == DefaultLayout || DefaultLayout == FRealtimeMeshBufferLayout::Invalid);
 					check(ExistingStream->IsOfType(GetRealtimeMeshBufferLayout<AccessLayout>()));
 				}
 				else if constexpr (!std::is_same_v<DataLayout, void>)
 				{
-					// If the concrete data type is valid, make sure the stream is in this format
 					check(ExistingStream->template IsOfType<DataLayout>());
 				}
 				else
@@ -1145,7 +1169,6 @@ namespace RealtimeMesh
 					}
 					else
 					{
-						// Convert on the fly, make sure it's convertible to this type
 						check(ExistingStream->template CanConvertTo<AccessLayout>());
 					}
 				}
@@ -1163,7 +1186,17 @@ namespace RealtimeMesh
 				FRealtimeMeshBufferLayout FinalLayout;
 				if constexpr (!std::is_void_v<DataLayout>)
 				{
-					FinalLayout = GetRealtimeMeshBufferLayout<DataLayout>();					
+					FinalLayout = GetRealtimeMeshBufferLayout<DataLayout>();
+					// With substream access a wider default layout of the same element type takes effect: the
+					// builder reaches its own elements and the rest stay zeroed.
+					if constexpr (bAllowSubstreamAccess)
+					{
+						if (DefaultLayout.IsValid() && DefaultLayout.GetElementType() == FinalLayout.GetElementType()
+							&& DefaultLayout.GetNumElements() >= FinalLayout.GetNumElements())
+						{
+							FinalLayout = DefaultLayout;
+						}
+					}
 				}
 				else
 				{
@@ -1176,8 +1209,33 @@ namespace RealtimeMesh
 			return TOptional<TRealtimeMeshStreamBuilderBase<AccessLayout, DataLayout, bAllowSubstreamAccess>>();
 		}
 
+		// Rows the linkage adds to Stream take its key's default. Binding a stream the GPU can't draw
+		// from logs once.
+		static FRealtimeMeshStreamDefaultRowValue DefaultRowFor(const FRealtimeMeshStream& Stream)
+		{
+			const FRealtimeMeshStreamSchema& Schema = FRealtimeMeshStreamSchema::FindChecked(Stream.GetStreamKey());
+			Schema.WarnIfNotDrawable(Stream.GetLayout());
+			return Schema.GetDefaultRowValue(Stream.GetLayout());
+		}
+
+		// A disabled stream that stays in the set must stop following the pool's row count.
+		template <typename StreamBuilderType>
+		static void UnbindAndReset(FRealtimeMeshStreamLinkage& Linkage, TOptional<StreamBuilderType>& Builder)
+		{
+			if (Builder.IsSet())
+			{
+				if (Linkage.ContainsStream(Builder->GetStream()))
+				{
+					Linkage.RemoveStream(Builder->GetStream());
+				}
+				Builder.Reset();
+			}
+		}
+
 	public:
 
+		// Existing depth-only streams are picked up and kept growing with their own triangles, as data.
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		TRealtimeMeshBuilderLocal(FRealtimeMeshStreamSet& InExistingStreams)
 			: Streams(InExistingStreams)
 			, Vertices(GetStreamBuilder<FVector3f>(FRealtimeMeshStreams::Position, true, GetRealtimeMeshBufferLayout<FVector3f>())->GetStream())
@@ -1190,40 +1248,38 @@ namespace RealtimeMesh
 			, TrianglePolyGroups(GetStreamBuilder<uint32, PolyGroupIndexType>(FRealtimeMeshStreams::PolyGroups))
 			, DepthOnlyTrianglePolyGroups(GetStreamBuilder<uint32, PolyGroupIndexType>(FRealtimeMeshStreams::DepthOnlyPolyGroups))
 		{
-			VerticesLinkage.BindStream(Vertices.GetStream(), FRealtimeMeshStreamDefaultRowValue());
+			VerticesLinkage.BindStream(Vertices.GetStream(), DefaultRowFor(Vertices.GetStream()));
 			if (Tangents.IsSet())
 			{
-				VerticesLinkage.BindStream(Tangents->GetStream(),
-					FRealtimeMeshStreamDefaultRowValue::Create(TRealtimeMeshTangents<FVector4f>(FVector3f::ZAxisVector, FVector3f::XAxisVector), Tangents->GetBufferLayout()));
+				VerticesLinkage.BindStream(Tangents->GetStream(), DefaultRowFor(Tangents->GetStream()));
 			}
 			if (TexCoords.IsSet())
 			{
-				VerticesLinkage.BindStream(TexCoords->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				VerticesLinkage.BindStream(TexCoords->GetStream(), DefaultRowFor(TexCoords->GetStream()));
 			}
 
 			if (Colors.IsSet())
 			{
-				VerticesLinkage.BindStream(Colors->GetStream(), FRealtimeMeshStreamDefaultRowValue::Create(FColor::White));
+				VerticesLinkage.BindStream(Colors->GetStream(), DefaultRowFor(Colors->GetStream()));
 			}
 
-			TrianglesLinkage.BindStream(Triangles.GetStream(), FRealtimeMeshStreamDefaultRowValue());
+			TrianglesLinkage.BindStream(Triangles.GetStream(), DefaultRowFor(Triangles.GetStream()));
 
 			if (TrianglePolyGroups.IsSet())
 			{
-				TrianglesLinkage.BindStream(TrianglePolyGroups->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				TrianglesLinkage.BindStream(TrianglePolyGroups->GetStream(), DefaultRowFor(TrianglePolyGroups->GetStream()));
 			}
 
 			if (DepthOnlyTriangles.IsSet())
 			{
-				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTriangles->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTriangles->GetStream(), DefaultRowFor(DepthOnlyTriangles->GetStream()));
 			}
 			if (DepthOnlyTrianglePolyGroups.IsSet())
 			{
-				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), DefaultRowFor(DepthOnlyTrianglePolyGroups->GetStream()));
 			}
-
-			
 		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 
 
@@ -1232,8 +1288,10 @@ namespace RealtimeMesh
 		FORCEINLINE bool HasTangents() const { return Tangents.IsSet(); }
 		FORCEINLINE bool HasTexCoords() const { return TexCoords.IsSet(); }
 		FORCEINLINE bool HasVertexColors() const { return Colors.IsSet(); }
+		// The builder's channel count (its NumTexCoords parameter), not the stream's.
 		FORCEINLINE SizeType NumTexCoordChannels() const { return HasTexCoords()? TexCoords->NumElements : 0; }
-		FORCEINLINE bool HasDepthOnlyTriangles() const { return DepthOnlyTriangles.IsSet(); }		
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
+		FORCEINLINE bool HasDepthOnlyTriangles() const { return DepthOnlyTriangles.IsSet(); }
 		FORCEINLINE bool HasPolyGroups() const { return TrianglePolyGroups.IsSet(); }
 
 
@@ -1246,8 +1304,7 @@ namespace RealtimeMesh
 			if (!Tangents.IsSet())
 			{
 				Tangents = GetStreamBuilder<TangentAccessType, TangentStreamType>(FRealtimeMeshStreams::Tangents, true, GetRealtimeMeshBufferLayout(ElementType, 2), true);
-				VerticesLinkage.BindStream(Tangents->GetStream(),
-					FRealtimeMeshStreamDefaultRowValue::Create(TRealtimeMeshTangents<FVector4f>(FVector3f::ZAxisVector, FVector3f::XAxisVector), Tangents->GetBufferLayout()));
+				VerticesLinkage.BindStream(Tangents->GetStream(), DefaultRowFor(Tangents->GetStream()));
 			}
 		}
 		template<typename NewTangentElementType = TangentElementType>
@@ -1260,7 +1317,7 @@ namespace RealtimeMesh
 		}
 		void DisableTangents(bool bRemoveExistingStreams = true)
 		{
-			Tangents.Reset();
+			UnbindAndReset(VerticesLinkage, Tangents);
 			if (bRemoveExistingStreams)
 			{
 				Streams.Remove(FRealtimeMeshStreams::Tangents);
@@ -1272,12 +1329,12 @@ namespace RealtimeMesh
 			if (!Colors.IsSet())
 			{
 				Colors = GetStreamBuilder<FColor>(FRealtimeMeshStreams::Color, true, GetRealtimeMeshBufferLayout<FColor>());
-				VerticesLinkage.BindStream(Colors->GetStream(), FRealtimeMeshStreamDefaultRowValue::Create(FColor::White));
+				VerticesLinkage.BindStream(Colors->GetStream(), DefaultRowFor(Colors->GetStream()));
 			}
 		}
 		void DisableColors(bool bRemoveExistingStreams = true)
 		{
-			Colors.Reset();
+			UnbindAndReset(VerticesLinkage, Colors);
 			if (bRemoveExistingStreams)
 			{
 				Streams.Remove(FRealtimeMeshStreams::Color);
@@ -1294,7 +1351,7 @@ namespace RealtimeMesh
 			if (!TexCoords.IsSet())
 			{
 				TexCoords = GetStreamBuilder<TexCoordAccessType, TexCoordStreamType, true>(FRealtimeMeshStreams::TexCoords, true, GetRealtimeMeshBufferLayout(ElementType, NumChannels), true);
-				VerticesLinkage.BindStream(TexCoords->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				VerticesLinkage.BindStream(TexCoords->GetStream(), DefaultRowFor(TexCoords->GetStream()));
 			}
 		}
 		template<typename NewTexCoordElementType = TexCoordElementType>
@@ -1307,13 +1364,15 @@ namespace RealtimeMesh
 		}
 		void DisableTexCoords(bool bRemoveExistingStreams = true)
 		{
-			TexCoords.Reset();
+			UnbindAndReset(VerticesLinkage, TexCoords);
 			if (bRemoveExistingStreams)
 			{
 				Streams.Remove(FRealtimeMeshStreams::TexCoords);
 			}
 		}
 
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void EnableDepthOnlyTriangles(const FRealtimeMeshElementType& ElementType)
 		{
 			checkf(ElementType.IsValid(), TEXT("Element type must be a valid type"));
@@ -1323,18 +1382,18 @@ namespace RealtimeMesh
 			if (!DepthOnlyTriangles.IsSet())
 			{
 				DepthOnlyTriangles = GetStreamBuilder<TriangleAccessType, TriangleStreamType>(FRealtimeMeshStreams::DepthOnlyTriangles, true, GetRealtimeMeshBufferLayout(ElementType, 3), true);
-				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTriangles->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTriangles->GetStream(), DefaultRowFor(DepthOnlyTriangles->GetStream()));
 			}
 
-			if (HasPolyGroups())
+			if (TrianglePolyGroups.IsSet() && !DepthOnlyTrianglePolyGroups.IsSet())
 			{
-				check(TrianglePolyGroups.IsSet());
 				DepthOnlyTrianglePolyGroups = GetStreamBuilder<uint32, PolyGroupIndexType>(FRealtimeMeshStreams::DepthOnlyPolyGroups, true,
 					TrianglePolyGroups->GetBufferLayout());
-				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), DefaultRowFor(DepthOnlyTrianglePolyGroups->GetStream()));
 			}
 		}
 		template<typename NewIndexType = IndexType>
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void EnableDepthOnlyTriangles()
 		{
 			static_assert(std::is_same_v<IndexType, NewIndexType>,
@@ -1342,17 +1401,22 @@ namespace RealtimeMesh
 
 			EnableDepthOnlyTriangles(GetRealtimeMeshDataElementType<NewIndexType>());
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void DisableDepthOnlyTriangles(bool bRemoveExistingStreams = true)
 		{
-			DepthOnlyTriangles.Reset();
+			// Depth-only poly groups have no meaning without depth-only triangles.
+			UnbindAndReset(DepthOnlyTrianglesLinkage, DepthOnlyTrianglePolyGroups);
+			UnbindAndReset(DepthOnlyTrianglesLinkage, DepthOnlyTriangles);
 			if (bRemoveExistingStreams)
 			{
 				Streams.Remove(FRealtimeMeshStreams::DepthOnlyTriangles);
+				Streams.Remove(FRealtimeMeshStreams::DepthOnlyPolyGroups);
 			}
 		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
-		
-		
+		// Poly groups also number the depth-only triangles a stream set already has.
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		void EnablePolyGroups(const FRealtimeMeshElementType& ElementType)
 		{
 			checkf(ElementType.IsValid(), TEXT("Element type must be a valid type"));
@@ -1362,12 +1426,12 @@ namespace RealtimeMesh
 			if (!TrianglePolyGroups.IsSet())
 			{
 				TrianglePolyGroups = GetStreamBuilder<uint32, PolyGroupIndexType>(FRealtimeMeshStreams::PolyGroups, true, GetRealtimeMeshBufferLayout(ElementType, 1), true);
-				TrianglesLinkage.BindStream(TrianglePolyGroups->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				TrianglesLinkage.BindStream(TrianglePolyGroups->GetStream(), DefaultRowFor(TrianglePolyGroups->GetStream()));
 			}
-			if (HasDepthOnlyTriangles() && !DepthOnlyTrianglePolyGroups.IsSet())
+			if (DepthOnlyTriangles.IsSet() && !DepthOnlyTrianglePolyGroups.IsSet())
 			{
 				DepthOnlyTrianglePolyGroups = GetStreamBuilder<uint32, PolyGroupIndexType>(FRealtimeMeshStreams::DepthOnlyPolyGroups, true, GetRealtimeMeshBufferLayout(ElementType, 1), true);
-				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), FRealtimeMeshStreamDefaultRowValue());
+				DepthOnlyTrianglesLinkage.BindStream(DepthOnlyTrianglePolyGroups->GetStream(), DefaultRowFor(DepthOnlyTrianglePolyGroups->GetStream()));
 			}
 		}
 		template<typename NewPolyGroupIndexType = PolyGroupIndexType>
@@ -1380,14 +1444,15 @@ namespace RealtimeMesh
 		}
 		void DisablePolyGroups(bool bRemoveExistingStreams = true)
 		{
-			TrianglePolyGroups.Reset();
-			DepthOnlyTrianglePolyGroups.Reset();
+			UnbindAndReset(TrianglesLinkage, TrianglePolyGroups);
+			UnbindAndReset(DepthOnlyTrianglesLinkage, DepthOnlyTrianglePolyGroups);
 			if (bRemoveExistingStreams)
 			{
 				Streams.Remove(FRealtimeMeshStreams::PolyGroups);
 				Streams.Remove(FRealtimeMeshStreams::DepthOnlyPolyGroups);
 			}
 		}
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 
 
@@ -1433,25 +1498,30 @@ namespace RealtimeMesh
 			Triangles.Empty();
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		SizeType NumDepthOnlyTriangles() const
 		{
 			return DepthOnlyTriangles.IsSet() ? DepthOnlyTriangles->Num() : 0;
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void ReserveNumDepthOnlyTriangles(SizeType TotalNum)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			DepthOnlyTriangles->Reserve(TotalNum);
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void ReserveAdditionalDepthOnlyTriangles(SizeType NumToAdd)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			DepthOnlyTriangles->Reserve(DepthOnlyTriangles->Num() + NumToAdd);
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetNumDepthOnlyTriangles(SizeType NewNum)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			DepthOnlyTriangles->SetNumUninitialized(NewNum);
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void EmptyDepthOnlyTriangles()
 		{
 			check(DepthOnlyTriangles.IsSet());
@@ -1463,17 +1533,14 @@ namespace RealtimeMesh
 
 		VertexBuilder AddVertex()
 		{
-			// Route through the linkage batch path: adds one row to every stream
-			// bound to VerticesLinkage in a single pass (Position zeroed via its
-			// empty default, the rest filled with their bound default row value),
-			// instead of paying a per-stream broadcast from Vertices.AddZeroed().
-			const SizeType Index = VerticesLinkage.AddRowsZeroed(1);
+			// Batch-add one row to every linked vertex stream, each filled with its default row value.
+			const SizeType Index = VerticesLinkage.AddRowsDefaulted(1);
 			return VertexBuilder(*this, Index);
 		}
 
 		VertexBuilder AddVertex(const FVector3f& InPosition)
 		{
-			const SizeType Index = VerticesLinkage.AddRowsZeroed(1);
+			const SizeType Index = VerticesLinkage.AddRowsDefaulted(1);
 			Vertices.Set(Index, InPosition);
 			return VertexBuilder(*this, Index);
 		}
@@ -1561,8 +1628,7 @@ namespace RealtimeMesh
 		void SetColor(int32 VertIdx, FColor VertexColor)
 		{
 			checkf(HasVertexColors(), TEXT("Vertex colors not enabled"));
-			// Setters address an existing row; auto-growing here would silently extend
-			// every linked vertex stream. Guard the index like SetPosition/SetNormal.
+			// No auto-grow: that would silently extend every linked vertex stream.
 			checkf(VertIdx < Colors->Num(), TEXT("SetColor index %d out of bounds (Num %d); append the vertex first"), VertIdx, Colors->Num());
 			Colors->Set(VertIdx, VertexColor);
 		}
@@ -1583,9 +1649,8 @@ namespace RealtimeMesh
 
 		SizeType AddTriangle(const TIndex3<uint32>& Triangle)
 		{
-			// Batch add one row across TrianglesLinkage (Triangles + PolyGroups
-			// when bound) in a single pass instead of a per-stream broadcast.
-			const SizeType Result = TrianglesLinkage.AddRowsZeroed(1);
+			// Also grows PolyGroups when bound.
+			const SizeType Result = TrianglesLinkage.AddRowsDefaulted(1);
 			Triangles.Set(Result, Triangle);
 			return Result;
 		}
@@ -1593,7 +1658,7 @@ namespace RealtimeMesh
 		SizeType AddTriangle(const TIndex3<uint32>& Triangle, uint32 MaterialIndex)
 		{
 			checkf(HasPolyGroups(), TEXT("Triangle material indices not enabled"));
-			const SizeType Result = TrianglesLinkage.AddRowsZeroed(1);
+			const SizeType Result = TrianglesLinkage.AddRowsDefaulted(1);
 			Triangles.Set(Result, Triangle);
 			TrianglePolyGroups->Set(Result, MaterialIndex);
 			return Result;
@@ -1601,7 +1666,7 @@ namespace RealtimeMesh
 
 		SizeType AddTriangle(uint32 Vert0, uint32 Vert1, uint32 Vert2)
 		{
-			const SizeType Result = TrianglesLinkage.AddRowsZeroed(1);
+			const SizeType Result = TrianglesLinkage.AddRowsDefaulted(1);
 			Triangles.Set(Result, TIndex3<uint32>(Vert0, Vert1, Vert2));
 			return Result;
 		}
@@ -1609,7 +1674,7 @@ namespace RealtimeMesh
 		SizeType AddTriangle(uint32 Vert0, uint32 Vert1, uint32 Vert2, uint32 MaterialIndex)
 		{
 			checkf(HasPolyGroups(), TEXT("Triangle material indices not enabled"));
-			const SizeType Result = TrianglesLinkage.AddRowsZeroed(1);
+			const SizeType Result = TrianglesLinkage.AddRowsDefaulted(1);
 			Triangles.Set(Result, TIndex3<uint32>(Vert0, Vert1, Vert2));
 			TrianglePolyGroups->Set(Result, MaterialIndex);
 			return Result;
@@ -1650,79 +1715,88 @@ namespace RealtimeMesh
 			return TrianglePolyGroups->Get(Index);
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTriangle(const TIndex3<uint32>& Triangle)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
-			// Batch add one row across DepthOnlyTrianglesLinkage in one pass.
-			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsZeroed(1);
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
+			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsDefaulted(1);
 			DepthOnlyTriangles->Set(Result, Triangle);
 			return Result;
 		}
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTriangle(const TIndex3<uint32>& Triangle, uint32 MaterialIndex)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			checkf(HasPolyGroups(), TEXT("Depth only triangle material indices not enabled"));
-			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsZeroed(1);
+			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsDefaulted(1);
 			DepthOnlyTriangles->Set(Result, Triangle);
 			DepthOnlyTrianglePolyGroups->Set(Result, MaterialIndex);
 			return Result;
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTriangle(uint32 Vert0, uint32 Vert1, uint32 Vert2)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
-			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsZeroed(1);
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
+			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsDefaulted(1);
 			DepthOnlyTriangles->Set(Result, TIndex3<uint32>(Vert0, Vert1, Vert2));
 			return Result;
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		int32 AddDepthOnlyTriangle(uint32 Vert0, uint32 Vert1, uint32 Vert2, uint32 MaterialIndex)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			checkf(HasPolyGroups(), TEXT("Depth only triangle material indices not enabled"));
-			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsZeroed(1);
+			const int32 Result = DepthOnlyTrianglesLinkage.AddRowsDefaulted(1);
 			DepthOnlyTriangles->Set(Result, TIndex3<uint32>(Vert0, Vert1, Vert2));
 			DepthOnlyTrianglePolyGroups->Set(Result, MaterialIndex);
 			return Result;
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyTriangle(SizeType Index, const TIndex3<uint32>& NewTriangle)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			DepthOnlyTriangles->Set(Index, NewTriangle);
 		}
 		
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyTriangle(SizeType Index, const TIndex3<uint32>& NewTriangle, uint32 MaterialIndex)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			checkf(HasPolyGroups(), TEXT("Depth only triangle material indices not enabled"));
 			DepthOnlyTriangles->Set(Index, NewTriangle);
 			DepthOnlyTrianglePolyGroups->Set(Index, MaterialIndex);
 		}
 
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyTriangle(SizeType Index, uint32 Vert0, uint32 Vert1, uint32 Vert2)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			DepthOnlyTriangles->Set(Index, TIndex3<uint32>(Vert0, Vert1, Vert2));
 		}
 		
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		void SetDepthOnlyTriangle(SizeType Index, uint32 Vert0, uint32 Vert1, uint32 Vert2, uint32 MaterialIndex)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			checkf(HasPolyGroups(), TEXT("Depth only triangle material indices not enabled"));
 			DepthOnlyTriangles->Set(Index, TIndex3<uint32>(Vert0, Vert1, Vert2));
 			DepthOnlyTrianglePolyGroups->Set(Index, MaterialIndex);
 		}
 		
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		TIndex3<uint32> GetDepthOnlyTriangle(SizeType Index)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			return DepthOnlyTriangles->Get(Index);
 		}
 		
+		UE_DEPRECATED(5.8, RMC_DEPTH_ONLY_DEPRECATION_MESSAGE)
 		uint32 GetDepthOnlyMaterialIndex(SizeType Index)
 		{
-			checkf(HasDepthOnlyTriangles(), TEXT("Depth only triangles not enabled"));
+			checkf(DepthOnlyTriangles.IsSet(), TEXT("Depth only triangles not enabled"));
 			checkf(HasPolyGroups(), TEXT("Depth only triangle material indices not enabled"));
 			return DepthOnlyTrianglePolyGroups->Get(Index);
 		}

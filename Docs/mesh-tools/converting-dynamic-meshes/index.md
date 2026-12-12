@@ -1,15 +1,11 @@
 ---
 title: Converting Dynamic & Procedural Meshes
-description: One-shot conversion between a RealtimeMesh and Geometry Scripting's UDynamicMesh, plus how RMC relates to UProceduralMeshComponent.
+description: One-shot conversion between a RealtimeMesh and Geometry Scripting's UDynamicMesh, and moving ProceduralMeshComponent content over.
 ---
 
-`URealtimeMeshDynamicMeshConverter` copies geometry between Geometry Scripting's `UDynamicMesh` (`UE::Geometry::FDynamicMesh3`) and RMC. It lives in the `RealtimeMeshExt` module (see the [section overview](../) for the `Build.cs` dependency).
+`URealtimeMeshDynamicMeshConverter` copies geometry between Geometry Scripting's `UDynamicMesh` (`UE::Geometry::FDynamicMesh3`) and RMC. It lives in the Pro `RealtimeMeshExt` module (see the [section overview](../) for the `Build.cs` dependency).
 
-This is a **one-shot** conversion. It takes a snapshot of the geometry, once.
-
-If what you actually want is a Realtime Mesh that *keeps itself in sync* with a `UDynamicMesh` as you edit it, you want [RealtimeMeshDynamic](../../mesh-types/realtime-mesh-dynamic/) instead. Different tool, different job.
-
-This page also covers [ProceduralMeshComponent](#proceduralmeshcomponent) at the bottom.
+This is a **one-shot** snapshot. For a Realtime Mesh that stays in sync with a `UDynamicMesh` as you edit it, use [RealtimeMeshDynamic](../../mesh-types/realtime-mesh-dynamic/).
 
 ## DynamicMesh to RealtimeMesh
 
@@ -28,7 +24,8 @@ Options.bWantNormals     = true;
 Options.bWantTangents    = true;
 Options.bWantUVs         = true;
 Options.bWantVertexColors = true;
-Options.bWantMaterialIDs = true;   // dynamic mesh material IDs become poly groups
+Options.bWantMaterialIDs = true;   // split into sections, written as poly groups
+Options.SectionSource    = ERealtimeMeshDynamicMeshSectionSource::MaterialID;   // or PolyGroup
 
 URealtimeMeshDynamicMeshConverter::CopyStreamSetFromDynamicMesh(SourceDynamicMesh3, StreamSet, Options);
 
@@ -37,11 +34,13 @@ const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(0, 
 Mesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet));
 ```
 
-The Blueprint node **Copy Realtime Mesh From Dynamic Mesh** does the whole thing in one call. It takes a `UDynamicMesh`, a target `URealtimeMeshSimple`, and a `FRealtimeMeshDynamicMeshConversionOptions` that also carries the target buffer set key, and gives you the mesh back with Success and Failure pins.
+Sections come from the mesh's **material IDs** by default, so a mesh with two materials becomes two sections, whatever its polygroups. Set `SectionSource` to `PolyGroup` to split by polygroup instead. The section IDs go into the stream set's `PolyGroups` stream, as 16-bit values when they all fit and 32-bit otherwise; appending IDs that don't fit to an existing 16-bit stream widens it. A mesh without a MaterialID attribute is one section and gets no `PolyGroups` stream (a `UDynamicMesh` always has the attribute; it adds one on every edit).
+
+The Blueprint node **Copy Realtime Mesh From Dynamic Mesh** does the whole thing in one call. It takes a `UDynamicMesh`, a target `URealtimeMeshSimple`, and a `FRealtimeMeshDynamicMeshConversionOptions`, and gives you the mesh back with Success and Failure pins. The options choose the buffer set it writes (**Buffer Set**; left unset, it writes a buffer set named "Default" in LOD 0), which attributes to copy (**Want Normals** and the others), and the **Section Source**.
 
 ### Filtering and remapping (C++ only)
 
-`FStreamSetDynamicMeshConversionOptions` has two `TFunction` hooks that let you transform the mesh as it is read. These are C++ only, since they are not `UPROPERTY`s, so they are available on the stream set functions but not from Blueprint:
+`FStreamSetDynamicMeshConversionOptions` has two C++-only `TFunction` hooks that transform the mesh as it is read:
 
 ```cpp
 FStreamSetDynamicMeshConversionOptions Options;
@@ -53,15 +52,15 @@ Options.TriangleFilterFunction =
         return ShouldKeep(Mesh, TriangleID);   // return false to skip this triangle
     };
 
-// Change each triangle's poly group, for example collapsing many groups into a few sections.
+// Change each triangle's section ID, for example collapsing many groups into a few sections.
 Options.PolyGroupRemapFunction =
-    [](const UE::Geometry::FDynamicMesh3& Mesh, int32 TriangleID)
+    [](const UE::Geometry::FDynamicMesh3& Mesh, int32 SectionID)
     {
-        return RemapGroup(Mesh, TriangleID);   // returns the poly group to emit
+        return RemapSection(SectionID);   // gets the ID read from SectionSource, returns the one to use
     };
 ```
 
-There is also `bAutoSortPolyGroupsIfNecessary`, on by default, which reorders triangles so each poly group ends up contiguous. RMC needs that to split them into sections cleanly.
+There is also `bAutoSortPolyGroupsIfNecessary`, on by default, which orders triangles by section so each section ends up contiguous, with its own vertices. RMC needs that to split them into sections cleanly.
 
 ## RealtimeMesh to DynamicMesh
 
@@ -78,6 +77,8 @@ URealtimeMeshDynamicMeshConverter::CopyStreamSetToDynamicMesh(StreamSet, OutMesh
 
 The Blueprint node **Copy Realtime Mesh To Dynamic Mesh** takes a `URealtimeMeshSimple` and a target `UDynamicMesh`.
 
+The stream set's `PolyGroups` stream becomes the dynamic mesh's polygroups and, when `SectionSource` is `MaterialID` (the default), its material IDs too, so converting back gives the same sections.
+
 That final `bShouldAppendToExisting` parameter on the C++ functions lets you accumulate several conversions into one dynamic mesh. `CopyStreamSetFromDynamicMesh` can also tell you where each poly group ended up, through its optional `OutGroupRanges` map (`TMap<int32, FRealtimeMeshStreamRange>`).
 
 ## Blueprint nodes at a glance
@@ -93,20 +94,8 @@ All four have Success and Failure execution pins.
 
 ## ProceduralMeshComponent
 
-There is **no converter** that reads an existing `UProceduralMeshComponent`'s sections into a stream set, the way the static mesh and dynamic mesh converters do. That is deliberate.
-
-RMC's answer to PMC is a **drop-in replacement component** instead. `URealtimeMeshProcedural`, in the core `RealtimeMeshComponent` module rather than `RealtimeMeshExt`, mirrors `UProceduralMeshComponent`'s Blueprint surface: `CreateMeshSection`, `CreateMeshSection_LinearColor`, `UpdateMeshSection`, `GetMeshSection`, `ClearMeshSection`, `ClearAllMeshSections`, `SetMeshSectionVisible`, `GetNumSections`, `AddCollisionConvexMesh`, and the rest.
-
-So PMC content migrates by swapping the component out, not by converting mesh data at runtime.
-
-`URealtimeMeshProceduralMeshLibrary` fills in the rest with the familiar geometry helpers (`GenerateBoxMesh`, `CalculateTangentsForMesh`, `ConvertQuadToTriangles`, `CreateGridMeshTriangles`, `CreateGridMeshWelded`, `CreateGridMeshSplit`, `GetSectionFromProceduralMesh`) mirroring `UKismetProceduralMeshLibrary`. They all produce the same plain CPU arrays `URealtimeMeshProcedural` expects.
-
-For the full API and a migration checklist, see [RealtimeMeshProcedural](../../mesh-types/realtime-mesh-procedural/).
-
-If you genuinely need the *geometry* out of a PMC as a stream set, read its section arrays with PMC's own API (or `GetSectionFromProceduralMesh` for a `URealtimeMeshProcedural`) and feed those arrays into a `TRealtimeMeshBuilderLocal`. That is the general [fill-a-stream-set pattern](../loading-meshes/#loading-other-formats).
+There is no PMC converter. To move PMC content over, swap the component for [RealtimeMeshProcedural](../../mesh-types/realtime-mesh-procedural/), which keeps PMC's API. If you need a PMC's geometry as a stream set, read its section arrays and feed them into a `TRealtimeMeshBuilderLocal` (see [Loading other formats](../loading-meshes/#loading-other-formats)).
 
 ## Related
 
-- [RealtimeMeshDynamic](../../mesh-types/realtime-mesh-dynamic/) for live mirroring of a `UDynamicMesh`, rather than the one-shot conversion here.
-- [RealtimeMeshProcedural](../../mesh-types/realtime-mesh-procedural/) for the PMC drop-in replacement.
 - [Mesh Optimization](../mesh-optimization/) for cleaning up a converted stream set before rendering.

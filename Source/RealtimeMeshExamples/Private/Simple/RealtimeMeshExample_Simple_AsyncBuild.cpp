@@ -3,50 +3,31 @@
 #include "Simple/RealtimeMeshExample_Simple_AsyncBuild.h"
 #include "RealtimeMeshSimple.h"
 #include "Core/RealtimeMeshFuture.h"
+#include "Mesh/RealtimeMeshBasicShapeTools.h"
 
 using namespace RealtimeMesh;
 
 namespace
 {
-	// Pure-CPU mesh build — safe to run on a worker thread (no UObject access).
+	// Pure CPU work with no UObject access, so it's safe on a worker thread.
 	FRealtimeMeshStreamSet BuildGridStreamSet()
 	{
+		constexpr int32 GridSize = 64;
+
+		// A flat 640 x 640 grid of 64 x 64 cells, centered on the actor.
 		FRealtimeMeshStreamSet StreamSet;
-		TRealtimeMeshBuilderLocal<uint32, FPackedNormal, FVector2DHalf, 1> Builder(StreamSet);
-		Builder.EnableTangents();
-		Builder.EnableTexCoords();
-		Builder.EnableColors();
+		URealtimeMeshBasicShapeTools::AppendGridMesh(StreamSet, FVector2f(320.0f, 320.0f), FIntPoint(GridSize, GridSize));
 
-		const int32 GridSize = 64;
-		const float Spacing = 10.0f;
-
-		for (int32 Y = 0; Y <= GridSize; Y++)
+		// Raise it into hills. The grid's vertices come in rows, so vertex Index is at column
+		// Index % (GridSize + 1) of row Index / (GridSize + 1).
+		TRealtimeMeshStreamBuilder<FVector3f> Positions(StreamSet.FindChecked(FRealtimeMeshStreams::Position));
+		for (int32 Index = 0; Index < Positions.Num(); Index++)
 		{
-			for (int32 X = 0; X <= GridSize; X++)
-			{
-				const float XPos = (X - GridSize * 0.5f) * Spacing;
-				const float YPos = (Y - GridSize * 0.5f) * Spacing;
-				const float ZPos = FMath::Sin(X * 0.3f) * FMath::Cos(Y * 0.3f) * 30.0f;
-
-				Builder.AddVertex(FVector3f(XPos, YPos, ZPos))
-					.SetNormalAndTangent(FVector3f(0.0f, 0.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
-					.SetTexCoord(FVector2f(X / (float)GridSize, Y / (float)GridSize))
-					.SetColor(FColor::White);
-			}
-		}
-
-		for (int32 Y = 0; Y < GridSize; Y++)
-		{
-			for (int32 X = 0; X < GridSize; X++)
-			{
-				const int32 BottomLeft = Y * (GridSize + 1) + X;
-				const int32 BottomRight = BottomLeft + 1;
-				const int32 TopLeft = BottomLeft + (GridSize + 1);
-				const int32 TopRight = TopLeft + 1;
-
-				Builder.AddTriangle(BottomLeft, TopLeft, TopRight);
-				Builder.AddTriangle(BottomLeft, TopRight, BottomRight);
-			}
+			const int32 X = Index % (GridSize + 1);
+			const int32 Y = Index / (GridSize + 1);
+			FVector3f Position = Positions.GetValue(Index);
+			Position.Z = FMath::Sin(X * 0.3f) * FMath::Cos(Y * 0.3f) * 30.0f;
+			Positions.Set(Index, Position);
 		}
 
 		return StreamSet;
@@ -72,7 +53,7 @@ void ARealtimeMeshExample_Simple_AsyncBuild::BeginPlay()
 {
 	Super::BeginPlay();
 
-	URealtimeMeshSimple* RealtimeMesh = Cast<URealtimeMeshSimple>(GetRealtimeMeshComponent()->GetRealtimeMesh());
+	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->TryGetRealtimeMeshAs<URealtimeMeshSimple>();
 	if (!RealtimeMesh)
 	{
 		return;
@@ -87,13 +68,13 @@ void ARealtimeMeshExample_Simple_AsyncBuild::BeginPlay()
 		return BuildGridStreamSet();
 	});
 
-	// 2) Hop back to the game thread to create the section group with the finished data.
+	// 2) Hop back to the game thread to create the buffer set with the finished data.
 	ContinueOnGameThread(MoveTemp(BuildFuture), [WeakMesh, WeakThis](TFuture<FRealtimeMeshStreamSet>&& Result)
 	{
-		const FRealtimeMeshStreamSet& StreamSet = Result.Get();
 		if (URealtimeMeshSimple* Mesh = WeakMesh.Get())
 		{
-			Mesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("AsyncMesh")), StreamSet);
+			// Consume() moves the finished StreamSet out of the future, so the mesh takes it without a copy.
+			Mesh->CreateBufferSet(FRealtimeMeshBufferSetKey::Create(0, FName("AsyncMesh")), Result.Consume());
 			if (ARealtimeMeshExample_Simple_AsyncBuild* Self = WeakThis.Get())
 			{
 				Self->VerifyMeshBuilt();

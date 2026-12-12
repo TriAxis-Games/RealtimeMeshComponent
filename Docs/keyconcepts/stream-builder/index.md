@@ -88,7 +88,7 @@ PositionBuilder.SetNumWithFill(128, FVector3f(0, 0, 1));
 
 Everything above is typed at compile time. Sometimes you cannot do that: the layout might come from Blueprint input, or you might need to pass a builder by reference into a function that is not a template.
 
-For those cases use `FRealtimeMeshDynamicBuilder` (`Core/RealtimeMeshDynamicBuilder.h`). It is a non-templated builder over a stream set. You choose the format when you enable each stream, and each write pays a small cost to work out the layout:
+For those cases use `FRealtimeMeshDynamicBuilder` (`Core/RealtimeMeshDynamicBuilder.h`), a non-templated builder over a stream set. You choose the format when you enable each stream, and each write pays a small cost to resolve the layout:
 
 ```cpp
 using namespace RealtimeMesh;
@@ -111,9 +111,23 @@ const int32 V0 = Builder.AddVertex(FVector3f(-50.0f, 0.0f, 0.0f));
 Builder.SetTangents(V0, FVector3f(0.0f, -1.0f, 0.0f), FVector3f(1.0f, 0.0f, 0.0f));
 Builder.SetColor(V0, FColor::Red);
 Builder.SetTexCoord(V0, /* Channel */ 0, FVector2f(0.0f, 0.0f));
+// ...V1 and V2 the same way...
 
 // Add a triangle, optionally tagging it with a poly group.
 Builder.AddTriangle(V0, V1, V2, /* PolyGroup */ 0);
 ```
 
-If you do know the format at compile time and you are in a hot loop, prefer the [local mesh builder](../mesh-local-builder/). Its accessors are matched to the format and have no indirection.
+New triangles start as 16-bit indices. The first time an index doesn't fit, the Triangles stream becomes 32-bit and keeps its rows, so a big mesh doesn't lose triangles. Poly groups work the same way.
+
+A common mistake is passing a poly group to `AddTriangle` without calling `EnablePolyGroups` first. The triangle is still added, but the group is dropped, and the builder logs a warning once.
+
+Calling an `Enable` function for a stream that is already on keeps its rows, converted to the format you ask for. For tex coords with a different channel count, the channels both counts have are kept, and a warning names the ones that are dropped.
+
+You can also point the builder at a stream set that already has data in it:
+
+* **Positions** are always stored as `FVector3f`. If the set holds positions in another format (for example `FVector3d`), the builder converts them when it is created.
+* **Triangles** keep the index type they already have, so existing 32-bit indices stay 32-bit, and 16-bit ones become 32-bit only when an index doesn't fit. A triangle stream with one index per row (as in some older saves) is laid out as three indices per row; the indices don't change.
+* **Tangents, colors, tex coords and poly groups** that already exist are switched on for you in their current format, as if you had called the matching `Enable` function. They are resized to match the vertex count (or the triangle count, for poly groups). A stream with more rows than that loses the extra rows, and a warning is logged. One in a format that isn't valid for its stream is left out, and that is logged too.
+* The builder never converts those streams. If one is in a format the GPU doesn't draw from, it logs a warning once that names the stream and the format to use. Tangents stored as `FVector4f` draw with wrong normals and `FLinearColor` colors draw with wrong colors; double tangents or tex coords can't be uploaded at all. Use `FPackedNormal` or `FPackedRGBA16N` tangents, `FColor` colors, and `FVector2f` or `FVector2DHalf` tex coords.
+
+If you know the format at compile time, prefer the [local mesh builder](../mesh-local-builder/), which has no per-write indirection.

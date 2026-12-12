@@ -11,16 +11,9 @@ class UWorld;
 class ARealtimeMeshActor;
 
 /**
- * Manages recomputation of "generated" mesh actors, eg to provide procedural mesh
- * generation in-Editor. Generally such procedural mesh generation
- * is expensive, and if many objects need to be generated, the regeneration needs to be 
- * managed at a higher level to ensure that the Editor remains responsive/interactive.
- * 
- * ARealtimeMeshActors register themselves with this Subsystem, and
- * allow the Subsystem to tell them when they should regenerate themselves (if necessary).
- * The current behavior is to run all pending generations on a Tick, however in future
- * this regeneration will be more carefully managed via throttling / timeslicing / etc.
- * 
+ * Runs deferred mesh generation for ARealtimeMeshActors with bDeferGeneration: every actor that
+ * asked for a rebuild gets one OnGenerateMesh call on the world's next tick (editor, PIE and game
+ * worlds, paused or not), however many times it asked.
  */
 UCLASS()
 class REALTIMEMESHCOMPONENT_API URealtimeMeshSubsystem : public UTickableWorldSubsystem
@@ -37,6 +30,7 @@ public:
 
 	virtual bool IsTickable() const override;
 	virtual bool IsTickableInEditor() const override;
+	virtual bool IsTickableWhenPaused() const override;
 	virtual void Tick(float DeltaTime) override;
 
 	virtual TStatId GetStatId() const override;
@@ -44,9 +38,7 @@ public:
 	bool RegisterGeneratedMeshActor(ARealtimeMeshActor* Actor);
 	void UnregisterGeneratedMeshActor(ARealtimeMeshActor* Actor);
 
-	// Flags an already-registered actor as needing a deferred-generation rebuild. Only actors on the
-	// pending list are visited by Tick, so the per-frame cost scales with actors that actually have
-	// work rather than with the total registered actor count.
+	// Queues a registered actor for a deferred rebuild. Tick only visits queued actors.
 	void MarkActorRebuildPending(ARealtimeMeshActor* Actor);
 
 	static URealtimeMeshSubsystem* GetInstance(UWorld* World);
@@ -65,13 +57,10 @@ namespace RealtimeMesh
 	{
 	private:
 		FCriticalSection SyncRoot;
-		// Meshes bucketed by their owning world (cached at mark time). A null/invalid world key holds
-		// world-agnostic meshes (standalone assets) and meshes whose world was destroyed; those are
-		// processed on whichever world ticks next. Each world tick swaps out only its own bucket under
-		// the lock and processes it outside the lock.
+		// Meshes bucketed by owning world (cached at mark time). The invalid-world bucket (standalone
+		// assets, destroyed worlds) is processed on whichever world ticks next.
 		TMap<TWeakObjectPtr<UWorld>, TSet<FRealtimeMeshWeakPtr>> MeshesToUpdateByWorld;
-		// Marks that arrived off the game thread, where resolving the owning world (a weak UObject
-		// pin + outer-chain walk) is not GC-safe. Resolved into buckets on the next game-thread tick.
+		// Marks from off the game thread, where resolving the world isn't GC-safe. Bucketed on the next tick.
 		TSet<FRealtimeMeshWeakPtr> UnresolvedMeshes;
 		FDelegateHandle EndOfFrameUpdateHandle;
 

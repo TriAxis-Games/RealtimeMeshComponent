@@ -11,11 +11,48 @@
 namespace RealtimeMesh
 {
 
+	enum class ERealtimeMeshLockMode : uint8
+	{
+		None,
+		Read,
+		Write,
+	};
+
+	/**
+	 * Proof that the mesh lock is held: the guard of the mesh it was taken on and in which mode. Functions taking one
+	 * read or change that mesh's data without locking again. FRealtimeMeshAccessContext holds the read lock and
+	 * FRealtimeMeshUpdateContext the write lock (until it commits).
+	 */
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshLockContext
 	{
+		/** Whether this context holds Guard in at least RequiredMode (a write lock also allows reading). */
+		bool Covers(const FRealtimeMeshGuard& Guard, ERealtimeMeshLockMode RequiredMode) const
+		{
+			return LockedGuard == &Guard && LockMode >= RequiredMode;
+		}
+
+		/** The guard this context locked; null for a context made with the default constructor, which records none. */
+		const FRealtimeMeshGuard* GetGuard() const { return LockedGuard; }
+		ERealtimeMeshLockMode GetLockMode() const { return LockMode; }
+
 	protected:
 		FRealtimeMeshLockContext() = default;
+		FRealtimeMeshLockContext(const FRealtimeMeshGuard& InGuard, ERealtimeMeshLockMode InLockMode)
+			: LockedGuard(&InGuard)
+			, LockMode(InLockMode)
+		{
+		}
 		UE_NONCOPYABLE(FRealtimeMeshLockContext);
+
+		/** For a context that released its lock before it is destroyed. */
+		void ClearLockMode() { LockMode = ERealtimeMeshLockMode::None; }
+
+	private:
+		const FRealtimeMeshGuard* LockedGuard = nullptr;
+		ERealtimeMeshLockMode LockMode = ERealtimeMeshLockMode::None;
+
+		// Lets tests give a context another mode, to check that accessors and mutators verify it.
+		friend struct FRealtimeMeshLockContextTestAccess;
 	};
 
 
@@ -35,7 +72,7 @@ namespace RealtimeMesh
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshStructuredDirtyTree
 	{
 	private:
-		struct SectionGroupEntry
+		struct BufferSetEntry
 		{
 			TSet<int32> Sections;        // section slot indices
 			bool bDirty;
@@ -43,7 +80,7 @@ namespace RealtimeMesh
 
 		struct LODEntry
 		{
-			TMap<int32, SectionGroupEntry> SectionGroups;  // keyed by buffer-set slot index
+			TMap<int32, BufferSetEntry> BufferSets;  // keyed by buffer-set slot index
 			bool bDirty;
 		};
 
@@ -61,49 +98,46 @@ namespace RealtimeMesh
 			DirtyTree[LODKey].bDirty = true;
 		}
 
-		void Flag(const FRealtimeMeshBufferSetKey& SectionGroupKey)
+		void Flag(const FRealtimeMeshBufferSetKey& BufferSetKey)
 		{
-			DirtyTree[SectionGroupKey.LOD()].SectionGroups.FindOrAdd(SectionGroupKey.Index()).bDirty = true;
+			DirtyTree[BufferSetKey.LOD()].BufferSets.FindOrAdd(BufferSetKey.Index()).bDirty = true;
 		}
 
 		void Flag(const FRealtimeMeshSectionKey& SectionKey)
 		{
-			// Bucket by the section's recorded buffer-set slot. SectionGroup() returns
-			// a key built from the section key's cached BufferSetSlotIndex.
-			DirtyTree[SectionKey.LOD()].SectionGroups.FindOrAdd(SectionKey.SectionGroup().Index()).Sections.Add(SectionKey.Index());
+			// Bucketed by the section key's cached buffer-set slot.
+			DirtyTree[SectionKey.LOD()].BufferSets.FindOrAdd(SectionKey.BufferSet().Index()).Sections.Add(SectionKey.Index());
 		}
 
 		bool IsDirty(const FRealtimeMeshLODKey& LODKey, bool bIncludeChildren = true) const
 		{
 			auto& LODEntry = DirtyTree[LODKey];
-			return LODEntry.bDirty || (bIncludeChildren && !LODEntry.SectionGroups.IsEmpty());
+			return LODEntry.bDirty || (bIncludeChildren && !LODEntry.BufferSets.IsEmpty());
 		}
 
-		bool IsDirty(const FRealtimeMeshBufferSetKey& SectionGroup, bool bIncludeChildren = true) const
+		bool IsDirty(const FRealtimeMeshBufferSetKey& BufferSet, bool bIncludeChildren = true) const
 		{
-			if (auto* SectionGroupEntry = DirtyTree[SectionGroup.LOD()].SectionGroups.Find(SectionGroup.Index()))
+			if (auto* BufferSetEntry = DirtyTree[BufferSet.LOD()].BufferSets.Find(BufferSet.Index()))
 			{
-				return SectionGroupEntry->bDirty || (bIncludeChildren && !SectionGroupEntry->Sections.IsEmpty());
+				return BufferSetEntry->bDirty || (bIncludeChildren && !BufferSetEntry->Sections.IsEmpty());
 			}
 			return false;
 		}
 
 		bool IsDirty(const FRealtimeMeshSectionKey& SectionKey) const
 		{
-			if (auto* SectionGroupEntry = DirtyTree[SectionKey.LOD()].SectionGroups.Find(SectionKey.SectionGroup().Index()))
+			if (auto* BufferSetEntry = DirtyTree[SectionKey.LOD()].BufferSets.Find(SectionKey.BufferSet().Index()))
 			{
-				return SectionGroupEntry->Sections.Contains(SectionKey.Index());
+				return BufferSetEntry->Sections.Contains(SectionKey.Index());
 			}
 			return false;
 		}
 
 		/**
-		 * Visits every dirty entry: SectionGroupSlot is INDEX_NONE for LOD-level dirt, otherwise
-		 * the buffer-set slot index of a dirty section group (flagged directly or via a dirty
-		 * section). Slot indices must be resolved back to full keys by the caller (the tree only
-		 * stores indices, not names).
+		 * BufferSetSlot is INDEX_NONE for LOD-level dirt, else the slot of a dirty buffer set
+		 * (flagged directly or via a section). The caller resolves slots back to full keys.
 		 */
-		void ForEachDirtyEntry(TFunctionRef<void(int32 LODIndex, int32 SectionGroupSlot)> Visitor) const
+		void ForEachDirtyEntry(TFunctionRef<void(int32 LODIndex, int32 BufferSetSlot)> Visitor) const
 		{
 			for (int32 LODIndex = 0; LODIndex < DirtyTree.Num(); LODIndex++)
 			{
@@ -112,7 +146,7 @@ namespace RealtimeMesh
 				{
 					Visitor(LODIndex, INDEX_NONE);
 				}
-				for (const auto& GroupPair : Entry.SectionGroups)
+				for (const auto& GroupPair : Entry.BufferSets)
 				{
 					if (GroupPair.Value.bDirty || !GroupPair.Value.Sections.IsEmpty())
 					{
@@ -131,14 +165,14 @@ namespace RealtimeMesh
 
 	public:
 
-		void Flag(const FRealtimeMeshBufferSetKey& SectionGroupKey, const FRealtimeMeshStreamKey& StreamKey)
+		void Flag(const FRealtimeMeshBufferSetKey& BufferSetKey, const FRealtimeMeshStreamKey& StreamKey)
 		{
-			DirtyStreams.FindOrAdd(SectionGroupKey).Add(StreamKey);
+			DirtyStreams.FindOrAdd(BufferSetKey).Add(StreamKey);
 		}
 
-		bool HasDirtyStreams(const FRealtimeMeshBufferSetKey& SectionGroup) const
+		bool HasDirtyStreams(const FRealtimeMeshBufferSetKey& BufferSet) const
 		{
-			const TSet<FRealtimeMeshStreamKey>* Found = DirtyStreams.Find(SectionGroup);
+			const TSet<FRealtimeMeshStreamKey>* Found = DirtyStreams.Find(BufferSet);
 			return Found != nullptr && !Found->IsEmpty();
 		}
 
@@ -154,12 +188,11 @@ namespace RealtimeMesh
 			return false;
 		}
 
-		const TSet<FRealtimeMeshStreamKey>& GetDirtyStreams(const FRealtimeMeshBufferSetKey& SectionGroup) const
+		const TSet<FRealtimeMeshStreamKey>& GetDirtyStreams(const FRealtimeMeshBufferSetKey& BufferSet) const
 		{
-			return DirtyStreams.FindChecked(SectionGroup);
+			return DirtyStreams.FindChecked(BufferSet);
 		}
 
-		/** Visits every section group that has at least one dirty stream this batch. */
 		void ForEachDirtyGroup(TFunctionRef<void(const FRealtimeMeshBufferSetKey&)> Visitor) const
 		{
 			for (const auto& Pair : DirtyStreams)
@@ -189,13 +222,12 @@ namespace RealtimeMesh
 			return Dirty.Contains(SectionKey);
 		}
 
-		// Hierarchical queries used by the FinalizeUpdate descent gates. Linear scans are fine
-		// here: the set only holds sections whose range changed in the current batch.
-		bool IsDirty(const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+		// Linear scans are fine: the set only holds sections changed in the current batch.
+		bool IsDirty(const FRealtimeMeshBufferSetKey& BufferSetKey) const
 		{
 			for (const FRealtimeMeshSectionKey& SectionKey : Dirty)
 			{
-				if (SectionKey.SectionGroup() == SectionGroupKey)
+				if (SectionKey.BufferSet() == BufferSetKey)
 				{
 					return true;
 				}
@@ -215,7 +247,6 @@ namespace RealtimeMesh
 			return false;
 		}
 
-		/** Visits every section whose stream range changed this batch. */
 		void ForEach(TFunctionRef<void(const FRealtimeMeshSectionKey&)> Visitor) const
 		{
 			for (const FRealtimeMeshSectionKey& SectionKey : Dirty)
@@ -236,9 +267,7 @@ namespace RealtimeMesh
 		uint32 bNeedsBoundsUpdate : 1;
 		uint32 bNeedsCollisionUpdate : 1;
 		uint32 bNeedsRenderProxyUpdate : 1;
-		// Set by the Set/Clear DistanceField / CardRepresentation paths so commit observers
-		// (OnUpdateCommitted subscribers, e.g. net sync) can see the change; the payloads
-		// themselves live on the mesh, not in the update state.
+		// Lets OnUpdateCommitted observers (e.g. net sync) see DF/card changes; payloads live on the mesh.
 		uint32 bDistanceFieldDirty : 1;
 		uint32 bCardRepresentationDirty : 1;
 
@@ -260,11 +289,16 @@ namespace RealtimeMesh
 		FRealtimeMeshContextRef Resources;
 		FRealtimeMeshUpdateStateRef UpdateState;
 		TUniquePtr<FRHICommandList> RHICmdList;
-		// The RHI command list is created lazily on first GetRHICmdList() use, so its
-		// validity can no longer double as the "not yet committed" sentinel. Track commit
-		// state explicitly so the destructor finalizes exactly once even when nothing was
-		// recorded (config-only updates and the in-place fast path never touch the list).
+		// RHICmdList is created lazily, so it can't mark commit state; this ensures the destructor
+		// finalizes exactly once even when nothing was recorded. Set once Commit finishes; the context
+		// can't be changed after that.
 		bool bCommitted;
+		// Compared at Commit to decide whether OnBoundsChanged fires.
+		TOptional<FBoxSphereBounds3f> BoundsAtStart;
+		// False when the mesh was gone at construction: UpdateState is then a base state, not the owner's type.
+		bool bStateFromOwner;
+		// States of the types asked for through GetState<T>() without an owner, keyed per type. Never read.
+		TMap<const void*, FRealtimeMeshUpdateStateRef> DiscardedStates;
 
 	public:
 		FRealtimeMeshUpdateContext(const TSharedRef<FRealtimeMesh>& InMesh);
@@ -277,37 +311,57 @@ namespace RealtimeMesh
 
 		bool ShouldUpdateProxy() const { return ProxyBuilder.IsValid(); }
 
-		FRealtimeMeshProxyUpdateBuilder* GetProxyBuilder() { return ProxyBuilder.IsValid()? &ProxyBuilder : nullptr; }
-		operator FRealtimeMeshProxyUpdateBuilder& () { return ProxyBuilder; }
+		FRealtimeMeshProxyUpdateBuilder* GetProxyBuilder() { CheckNotCommitted(); return ProxyBuilder.IsValid()? &ProxyBuilder : nullptr; }
+		operator FRealtimeMeshProxyUpdateBuilder& () { CheckNotCommitted(); return ProxyBuilder; }
 
 		FRHICommandList& GetRHICmdList();
 
-		FRealtimeMeshUpdateState& GetState() { return *UpdateState; }
+		FRealtimeMeshUpdateState& GetState() { CheckNotCommitted(); return *UpdateState; }
 		template<typename UpdateStateType>
-		UpdateStateType& GetState() { return static_cast<UpdateStateType&>(GetState()); }
+		UpdateStateType& GetState()
+		{
+			if (bStateFromOwner)
+			{
+				return static_cast<UpdateStateType&>(GetState());
+			}
+			// Without the mesh the owner's state type is unknown, and nothing this context records is ever
+			// applied: hand out a discarded state of the asked type rather than downcast the base one.
+			CheckNotCommitted();
+			// Its address is the type's key. Not const: the linker may fold identical read-only data, which would give two
+			// types one key (MSVC /Gw with /OPT:ICF, lld --icf=all).
+			static uint8 TypeKey = 0;
+			FRealtimeMeshUpdateStateRef* State = DiscardedStates.Find(&TypeKey);
+			if (!State)
+			{
+				State = &DiscardedStates.Add(&TypeKey, MakeShared<UpdateStateType>());
+			}
+			return static_cast<UpdateStateType&>(**State);
+		}
 
 
+		/**
+		 * Finalizes the update and sends it to the render proxy. Resolves NoProxy when the mesh has no
+		 * render proxy, NoUpdate when nothing reached the proxy, Updated once the proxy has the change.
+		 * Releases the write lock before broadcasting OnBoundsChanged. Call it at most once; the context
+		 * can't be used to change the mesh afterwards (checked).
+		 */
 		TFuture<ERealtimeMeshProxyUpdateStatus> Commit();
+
+	private:
+		FRealtimeMeshUpdateContext(const FRealtimeMeshContextRef& InResources, const FRealtimeMeshPtr& InMesh);
+
+		FORCEINLINE void CheckNotCommitted() const
+		{
+			checkf(!bCommitted, TEXT("FRealtimeMeshUpdateContext used after Commit()"));
+		}
 	};
 
 
 	/**
-	 * Shared base for the two task accumulator flavors. Holds the task list and
-	 * the per-element add helpers (walk to LOD / SectionGroup / Section with
-	 * ensure + error log). Doesn't own a lock — that's deliberate: builders
-	 * are sometimes long-lived (e.g. the async-pipeline state in
-	 * RealtimeMeshExt's factory accumulates tasks across milliseconds-scale
-	 * async work, and holding the write lock that long would deadlock
-	 * everything else). Concrete builders construct their LockContext locally
-	 * at Execute / Commit time.
-	 *
-	 * Tasks captured here are shaped as
-	 *     void(FRealtimeMeshLockContext&, const FRealtimeMesh&)
-	 * with const navigation through the mesh tree. Element accessors
-	 * (Mesh.GetLOD, LOD.GetSectionGroup, BufferSet.GetSection) return mutable
-	 * shared_ptrs even from a const parent, so write tasks added via the
-	 * FRealtimeMeshUpdateBuilder wrapper safely downcast the context and
-	 * navigate to mutable elements at run time.
+	 * Shared task list for FRealtimeMeshAccessor and FRealtimeMeshUpdateBuilder. Holds no lock on
+	 * purpose: builders can accumulate tasks across long async work, so the lock is only taken in
+	 * Execute / Commit. Element accessors return mutable pointers even from a const parent, which
+	 * is how the update builder's write tasks reach mutable elements.
 	 */
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshTaskBuilderBase
 	{
@@ -320,8 +374,7 @@ namespace RealtimeMesh
 		FRealtimeMeshTaskBuilderBase() = default;
 		UE_NONCOPYABLE(FRealtimeMeshTaskBuilderBase)
 
-		// Helper for derived classes to invoke from Execute / Commit once
-		// they've constructed their concrete LockContext.
+		// Called by derived classes from Execute / Commit once the lock is held.
 		void RunTasks(FRealtimeMeshLockContext& LockContext, const FRealtimeMesh& Mesh);
 
 	public:
@@ -349,14 +402,14 @@ namespace RealtimeMesh
 			});
 		}
 
-		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshBufferSet&)>&& Function);
+		void AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshBufferSet&)>&& Function);
 
-		template <typename SectionGroupType>
-		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const SectionGroupType&)>&& Function)
+		template <typename BufferSetType>
+		void AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const BufferSetType&)>&& Function)
 		{
-			AddSectionGroupTask(SectionGroupKey, [Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& SectionGroup)
+			AddBufferSetTask(BufferSetKey, [Func = MoveTemp(Function)](FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSet& BufferSet)
 			{
-				Func(LockContext, static_cast<const SectionGroupType&>(SectionGroup));
+				Func(LockContext, static_cast<const BufferSetType&>(BufferSet));
 			});
 		}
 
@@ -370,13 +423,23 @@ namespace RealtimeMesh
 				Func(LockContext, static_cast<const SectionType&>(Section));
 			});
 		}
+
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
+		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const FRealtimeMeshBufferSet&)>&& Function)
+		{
+			AddBufferSetTask(SectionGroupKey, MoveTemp(Function));
+		}
+
+		template <typename SectionGroupType>
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
+		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshLockContext&, const SectionGroupType&)>&& Function)
+		{
+			AddBufferSetTask<SectionGroupType>(SectionGroupKey, MoveTemp(Function));
+		}
 	};
 
 
-	/**
-	 * Read-only task accumulator. Execute(Mesh) acquires the read lock,
-	 * runs every queued task against it, releases on exit.
-	 */
+	/** Read-only task accumulator. Execute runs every queued task under the read lock. */
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshAccessor : public FRealtimeMeshTaskBuilderBase
 	{
 	public:
@@ -387,36 +450,30 @@ namespace RealtimeMesh
 
 
 	/*
-	 *	Helper for creating a batch update to the RMC. This is used to group multiple things
-	 *	like updating several lods, section groups, sections, or distancefield/cards as well as collision into
-	 *	a single update that will lock once and apply everything at once.
-	 *	This will also make it easy to have those calls batch render thread actions so those all get applied at once as well.
-	 *
-	 *	Commit(Mesh) acquires the write lock, runs every queued task, publishes
-	 *	the proxy update, releases on exit. Inherits the const "read task"
-	 *	overloads from FRealtimeMeshTaskBuilderBase (useful for inspect-then-
-	 *	conditionally-update patterns); also exposes write-flavored Add*Task
-	 *	overloads taking an FRealtimeMeshUpdateContext& and a mutable element ref.
+	 *	Batches updates to LODs, buffer sets, sections, DF/cards and collision so they apply
+	 *	under one write lock and one render-thread update. Commit runs every queued task and
+	 *	publishes the proxy update. Read tasks (from the base) and write tasks can be mixed.
 	 */
 	struct REALTIMEMESHCOMPONENT_API FRealtimeMeshUpdateBuilder : public FRealtimeMeshTaskBuilderBase
 	{
 	public:
 		FRealtimeMeshUpdateBuilder() = default;
 
+		// Runs the tasks in one update context and commits it. A task whose LOD, buffer set or section doesn't exist
+		// logs an error and is skipped; the others still apply, and the future reports their result.
 		TFuture<ERealtimeMeshProxyUpdateStatus> Commit(const TSharedRef<FRealtimeMesh>& Mesh);
 
-		// Keep the inherited const-task overloads visible alongside the
-		// write-flavored ones below (C++ name hiding rules).
+		// Unhide the inherited read-task overloads.
 		using FRealtimeMeshTaskBuilderBase::AddMeshTask;
 		using FRealtimeMeshTaskBuilderBase::AddLODTask;
-		using FRealtimeMeshTaskBuilderBase::AddSectionGroupTask;
+		using FRealtimeMeshTaskBuilderBase::AddBufferSetTask;
 		using FRealtimeMeshTaskBuilderBase::AddSectionTask;
+		PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		using FRealtimeMeshTaskBuilderBase::AddSectionGroupTask;
+		PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
-		// Write-flavored entry points. Caller's lambda gets a concrete
-		// FRealtimeMeshUpdateContext& and a mutable element ref. Internally
-		// these wrap into the base's read-task shape and downcast at run time;
-		// the downcast is safe because UpdateBuilder::Commit always constructs
-		// an UpdateContext, and only this class stores these wrapped lambdas.
+		// Write tasks. These downcast the base's lock context at run time, which is safe because
+		// Commit always supplies an FRealtimeMeshUpdateContext.
 		void AddMeshTask(TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMesh&)>&& Function);
 
 		template <typename MeshType>
@@ -439,14 +496,14 @@ namespace RealtimeMesh
 			});
 		}
 
-		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMeshBufferSet&)>&& Function);
+		void AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMeshBufferSet&)>&& Function);
 
-		template <typename SectionGroupType>
-		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, SectionGroupType&)>&& Function)
+		template <typename BufferSetType>
+		void AddBufferSetTask(const FRealtimeMeshBufferSetKey& BufferSetKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, BufferSetType&)>&& Function)
 		{
-			AddSectionGroupTask(SectionGroupKey, [Func = MoveTemp(Function)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSet& SectionGroup)
+			AddBufferSetTask(BufferSetKey, [Func = MoveTemp(Function)](FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshBufferSet& BufferSet)
 			{
-				Func(UpdateContext, static_cast<SectionGroupType&>(SectionGroup));
+				Func(UpdateContext, static_cast<BufferSetType&>(BufferSet));
 			});
 		}
 
@@ -459,6 +516,19 @@ namespace RealtimeMesh
 			{
 				Func(UpdateContext, static_cast<SectionType&>(Section));
 			});
+		}
+
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
+		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, FRealtimeMeshBufferSet&)>&& Function)
+		{
+			AddBufferSetTask(SectionGroupKey, MoveTemp(Function));
+		}
+
+		template <typename SectionGroupType>
+		UE_DEPRECATED(5.8, "Use AddBufferSetTask.")
+		void AddSectionGroupTask(const FRealtimeMeshBufferSetKey& SectionGroupKey, TUniqueFunction<void(FRealtimeMeshUpdateContext&, SectionGroupType&)>&& Function)
+		{
+			AddBufferSetTask<SectionGroupType>(SectionGroupKey, MoveTemp(Function));
 		}
 	};
 }

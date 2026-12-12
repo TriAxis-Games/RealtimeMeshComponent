@@ -6,14 +6,15 @@
 
 ARealtimeMeshExample_Procedural_Basic::ARealtimeMeshExample_Procedural_Basic()
 {
+	// Built once from the properties, so OnGenerateMesh does it after construction settles.
+	bDeferGeneration = true;
+
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Procedural_Basic",
 		"URealtimeMeshProcedural: create a box section the ProceduralMeshComponent way (parallel TArrays via CreateMeshSection).");
 }
 
-void ARealtimeMeshExample_Procedural_Basic::OnConstruction(const FTransform& Transform)
+void ARealtimeMeshExample_Procedural_Basic::OnGenerateMesh_Implementation()
 {
-	Super::OnConstruction(Transform);
-
 	URealtimeMeshProcedural* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshProcedural>();
 
 	// Generate box geometry into PMC-style parallel arrays.
@@ -27,7 +28,7 @@ void ARealtimeMeshExample_Procedural_Basic::OnConstruction(const FTransform& Tra
 	TArray<FColor> VertexColors;
 	VertexColors.Init(FColor::White, Vertices.Num());
 
-	// Create section 0. Each PMC section index maps to its own section group internally.
+	// Create section 0. Each PMC section index maps to its own buffer set internally.
 	RealtimeMesh->CreateMeshSection(0, Vertices, Triangles, Normals, UVs, VertexColors, Tangents, /*bCreateCollision*/ true);
 
 	VerifyMeshBuilt();

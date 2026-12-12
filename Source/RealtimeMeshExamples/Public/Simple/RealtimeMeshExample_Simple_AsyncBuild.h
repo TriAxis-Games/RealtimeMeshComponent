@@ -7,13 +7,12 @@
 #include "RealtimeMeshExample_Simple_AsyncBuild.generated.h"
 
 /**
- * Builds the (potentially expensive) StreamSet on a worker thread, then commits
- * it back on the game thread — the recommended pattern for heavy procedural
- * geometry so you don't stall the game thread. Uses RealtimeMesh's async helpers
- * DoOnAsyncThread + ContinueOnGameThread.
+ * Builds the StreamSet on a worker thread and applies it on the game thread, the
+ * recommended pattern for heavy procedural geometry. Uses DoOnAsyncThread and
+ * ContinueOnGameThread.
  *
- * The build runs in BeginPlay (not OnConstruction) so it isn't kicked off
- * repeatedly while editing in the editor; spawn it in PIE to see it populate.
+ * Runs in BeginPlay rather than OnConstruction so editing in the editor doesn't
+ * restart it; play in PIE to see it populate.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_AsyncBuild : public ARealtimeMeshExampleActor

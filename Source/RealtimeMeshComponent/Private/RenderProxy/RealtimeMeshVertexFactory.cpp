@@ -1,10 +1,9 @@
 ﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
-/*=============================================================================
-	RealtimeMeshVertexFactory.cpp: Local vertex factory implementation
-=============================================================================*/
-
 #include "RenderProxy/RealtimeMeshVertexFactory.h"
+#include "Core/RealtimeMeshEngineCompat.h"
+#include "RenderProxy/RealtimeMeshBufferCreation.h"
+#include "RenderProxy/RealtimeMeshGPUScene.h"
 
 
 #include "SceneView.h"
@@ -43,38 +42,27 @@ namespace RealtimeMesh
 
 	static TGlobalResource<FRealtimeMeshSpeedTreeWindNullUniformBuffer> GSpeedTreeWindNullUniformBuffer;
 
-	// DUP-028: shared body for the three FRealtimeMeshNull*VertexBuffer::InitRHI
-	// implementations below. The per-class differences — element type, debug name,
-	// pixel format, and the single element written at index 0 — are passed
-	// explicitly at each call site. The base FVertexBuffer::InitRHI() call stays in
-	// each override (it is a member call, not part of the shared body).
+	// One-element, zero-stride buffer shared by the FRealtimeMeshNull*VertexBuffer types.
 	template <typename VertexType>
 	static void InitNullVertexBuffer(FRHICommandListBase& RHICmdList, FBufferRHIRef& VertexBufferRHI, FShaderResourceViewRHIRef& VertexBufferSRV,
 		const TCHAR* DebugName, EPixelFormat PixelFormat, const VertexType& InitialValue)
 	{
-#if RMC_ENGINE_ABOVE_5_6
-		FRHIBufferCreateDesc VertexBufferDesc = FRHIBufferCreateDesc::CreateVertex(DebugName)
-			.SetStride(0)
-			.SetSize(sizeof(VertexType))
-			.SetUsage(BUF_Static | BUF_VertexBuffer | BUF_ShaderResource)
-			.SetInitialState(ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
-		VertexBufferRHI = RHICmdList.CreateBuffer(VertexBufferDesc);
-#else
-		FRHIResourceCreateInfo CreateInfo(DebugName);
-		VertexBufferRHI = RHICmdList.CreateBuffer(sizeof(VertexType), BUF_Static | BUF_VertexBuffer | BUF_ShaderResource, 0, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, CreateInfo);
-#endif
+		FRealtimeMeshBufferCreateParams Params;
+		Params.DebugName = DebugName;
+		Params.Size = sizeof(VertexType);
+		Params.Usage = BUF_Static | BUF_VertexBuffer | BUF_ShaderResource;
+		Params.InitialState = ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask;
+		VertexBufferRHI = CreateRealtimeMeshBuffer(RHICmdList, Params);
 
 		VertexType* Vertices = static_cast<VertexType*>(RHICmdList.LockBuffer(VertexBufferRHI, 0, sizeof(VertexType), RLM_WriteOnly));
 		Vertices[0] = InitialValue;
 		RHICmdList.UnlockBuffer(VertexBufferRHI);
 
 		VertexBufferSRV = RHICmdList.CreateShaderResourceView(FShaderResourceViewInitializer(VertexBufferRHI, PixelFormat));
-		// VertexBufferSRV = RHICmdList.CreateShaderResourceView(VertexBufferRHI, sizeof(VertexType), PixelFormat);
 	}
 
 	void FRealtimeMeshNullColorVertexBuffer::InitRHI(FRHICommandListBase& RHICmdList)
 	{
-		// DUP-028: per-class bits — FColor / PF_R8G8B8A8 / opaque white default.
 		InitNullVertexBuffer<FColor>(RHICmdList, VertexBufferRHI, VertexBufferSRV,
 			TEXT("FRealtimeMeshNullColorVertexBuffer"), PF_R8G8B8A8, FColor(255, 255, 255, 255));
 
@@ -89,7 +77,6 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshNullTangentVertexBuffer::InitRHI(FRHICommandListBase& RHICmdList)
 	{
-		// DUP-028: per-class bits — TRealtimeMeshTangents<FPackedRGBA16N> / PF_R16G16B16A16_SINT / Z,Y,X basis default.
 		InitNullVertexBuffer<TRealtimeMeshTangents<FPackedRGBA16N>>(RHICmdList, VertexBufferRHI, VertexBufferSRV,
 			TEXT("FRealtimeMeshNullTangentVertexBuffer"), PF_R16G16B16A16_SINT,
 			TRealtimeMeshTangents<FPackedRGBA16N>(FVector3f::ZAxisVector, FVector3f::YAxisVector, FVector3f::XAxisVector));
@@ -105,7 +92,6 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshNullTexCoordVertexBuffer::InitRHI(FRHICommandListBase& RHICmdList)
 	{
-		// DUP-028: per-class bits — FVector2f / PF_G32R32F / zero default.
 		InitNullVertexBuffer<FVector2f>(RHICmdList, VertexBufferRHI, VertexBufferSRV,
 			TEXT("FRealtimeMeshNullTexCoordVertexBuffer"), PF_G32R32F, FVector2f::ZeroVector);
 
@@ -129,7 +115,6 @@ namespace RealtimeMesh
 	{
 		FLocalVertexFactoryUniformShaderParameters UniformParameters;
 
-		constexpr FColorVertexBuffer* OverrideColorVertexBuffer = nullptr;
 		constexpr int32 BaseVertexIndex = 0;
 		constexpr int32 PreSkinBaseVertexIndex = 0;
 
@@ -144,16 +129,8 @@ namespace RealtimeMesh
 			UniformParameters.VertexFetch_PackedTangentsBuffer = RealtimeMeshVertexFactory->GetTangentsSRV();
 			UniformParameters.VertexFetch_TexCoordBuffer = RealtimeMeshVertexFactory->GetTextureCoordinatesSRV();
 
-			if (OverrideColorVertexBuffer)
-			{
-				UniformParameters.VertexFetch_ColorComponentsBuffer = OverrideColorVertexBuffer->GetColorComponentsSRV();
-				ColorIndexMask = OverrideColorVertexBuffer->GetNumVertices() > 1 ? ~0 : 0;
-			}
-			else
-			{
-				UniformParameters.VertexFetch_ColorComponentsBuffer = RealtimeMeshVertexFactory->GetColorComponentsSRV();
-				ColorIndexMask = (int32)RealtimeMeshVertexFactory->GetColorIndexMask();
-			}
+			UniformParameters.VertexFetch_ColorComponentsBuffer = RealtimeMeshVertexFactory->GetColorComponentsSRV();
+			ColorIndexMask = (int32)RealtimeMeshVertexFactory->GetColorIndexMask();
 		}
 		else
 		{
@@ -175,6 +152,12 @@ namespace RealtimeMesh
 
 		UniformParameters.VertexFetch_Parameters = {ColorIndexMask, NumTexCoords, LightMapCoordinateIndex, EffectiveBaseVertexIndex};
 		UniformParameters.PreSkinBaseVertexIndex = EffectivePreSkinBaseVertexIndex;
+#if RMC_ENGINE_GPU_SKIN_PASSTHROUGH_IN_UNIFORM_BUFFER
+		// 5.8 reads bIsGPUSkinPassThrough from this buffer instead of a loose parameter, so it is per factory rather
+		// than per draw. Draws whose loose buffer isn't stamped for the frame still use the current position.
+		UniformParameters.bIsGPUSkinPassThrough = RealtimeMeshVertexFactory->HasPrevPosition() ? 1 : 0;
+		UniformParameters.InstanceDitherParameters = MakeNullLocalVertexFactoryInstanceDitherParameters();
+#endif
 
 		return TUniformBufferRef<FLocalVertexFactoryUniformShaderParameters>::CreateUniformBufferImmediate(UniformParameters, UniformBuffer_MultiFrame);
 	}
@@ -182,42 +165,16 @@ namespace RealtimeMesh
 
 	FIndexBuffer& FRealtimeMeshLocalVertexFactory::GetIndexBuffer(bool& bDepthOnly, bool& bMatrixInverted, struct FRealtimeMeshResourceReferenceList& ActiveResources) const
 	{
-		if (bDepthOnly)
-		{
-			if (bMatrixInverted)
-			{
-				if (const auto ReversedDepth = ReversedDepthOnlyIndexBuffer.Pin())
-				{
-					ActiveResources.AddResource(ReversedDepth);
-					return *ReversedDepth.Get();
-				}
-			}
-
-			if (const auto DepthOnly = DepthOnlyIndexBuffer.Pin())
-			{
-				ActiveResources.AddResource(DepthOnly);
-				bMatrixInverted = false;
-				return *DepthOnly.Get();
-			}
-		}
-
-		if (bMatrixInverted)
-		{
-			if (const auto Reversed = ReversedIndexBuffer.Pin())
-			{
-				ActiveResources.AddResource(Reversed);
-				bDepthOnly = false;
-				return *Reversed.Get();
-			}
-		}
-
-		const auto Normal = IndexBuffer.Pin();
-		check(Normal.IsValid());
-		ActiveResources.AddResource(Normal);
-
-		bMatrixInverted = false;
+		// Called for every mesh batch: no references are taken (see IndexBufferForDraw), and ActiveResources is unused.
 		bDepthOnly = false;
-		return *Normal.Get();
+		if (bMatrixInverted && ReversedIndexBufferForDraw)
+		{
+			return *ReversedIndexBufferForDraw;
+		}
+
+		check(IndexBufferForDraw);
+		bMatrixInverted = false;
+		return *IndexBufferForDraw;
 	}
 
 	
@@ -236,20 +193,20 @@ namespace RealtimeMesh
 		FInt32Range ValidVertexRange(0, TNumericLimits<int32>::Max());
 		FInt32Range ValidIndexRange(0, TNumericLimits<int32>::Max());
 
-		// Bind Position
 		BindVertexBuffer(bIsValid, ValidVertexRange, InUseVertexBuffers, DataType.PositionComponent, Buffers,
 		                 FRealtimeMeshStreams::PositionStreamName, EVertexStreamUsage::Default);
 		BindVertexBufferSRV(bIsValid, DataType.PositionComponentSRV, Buffers, FRealtimeMeshStreams::PositionStreamName);
 
-		// Prev-position (motion vectors): if a PositionPrev stream is present, capture its SRV (and the
-		// current Position SRV) for the loose uniform buffer the velocity pass reads. Reset each call.
+		// With a PositionPrev stream, capture it and the current position SRV for the velocity pass.
 		bHasPrevPosition = false;
 		CurrentPositionSRV = nullptr;
 		PrevPositionSRV = nullptr;
 		{
 			const TSharedPtr<FRealtimeMeshGPUBuffer> PrevPosBuffer = Buffers.FindRef(FRealtimeMeshStreams::PositionPrev);
 			const TSharedPtr<FRealtimeMeshGPUBuffer> PosBuffer = Buffers.FindRef(FRealtimeMeshStreams::Position);
-			if (PrevPosBuffer && PrevPosBuffer->Num() > 0 && PosBuffer)
+			// The velocity shader reads both buffers per vertex, so they must match in size and format.
+			if (PrevPosBuffer && PrevPosBuffer->Num() > 0 && PosBuffer && PrevPosBuffer->Num() == PosBuffer->Num()
+				&& PrevPosBuffer->GetBufferLayout() == PosBuffer->GetBufferLayout())
 			{
 				const FRealtimeMeshVertexBuffer* PrevVB = static_cast<const FRealtimeMeshVertexBuffer*>(PrevPosBuffer.Get());
 				const FRealtimeMeshVertexBuffer* PosVB = static_cast<const FRealtimeMeshVertexBuffer*>(PosBuffer.Get());
@@ -261,8 +218,6 @@ namespace RealtimeMesh
 				}
 			}
 		}
-
-		// Bind Tangents
 
 		const TSharedPtr<FRealtimeMeshGPUBuffer> TangentBuffer = Buffers.FindRef(FRealtimeMeshStreams::Tangents);
 		if (TangentBuffer && TangentBuffer->Num() > 0)
@@ -280,7 +235,6 @@ namespace RealtimeMesh
 			DataType.TangentsSRV = GRealtimeMeshNullTangentVertexBuffer.VertexBufferSRV;
 		}
 
-		// Bind Color		
 		const TSharedPtr<FRealtimeMeshGPUBuffer> ColorBuffer = Buffers.FindRef(FRealtimeMeshStreams::Color);
 		if (ColorBuffer && ColorBuffer->Num() > 0)
 		{
@@ -294,7 +248,6 @@ namespace RealtimeMesh
 			DataType.ColorComponentsSRV = GRealtimeMeshNullColorVertexBuffer.VertexBufferSRV;			
 		}
 
-		// Bind TexCoords
 		DataType.NumTexCoords = 0;
 		DataType.TextureCoordinates.Empty();		
 		const TSharedPtr<FRealtimeMeshGPUBuffer> TexCoordBuffer = Buffers.FindRef(FRealtimeMeshStreams::TexCoords);
@@ -311,14 +264,10 @@ namespace RealtimeMesh
 			DataType.TextureCoordinatesSRV = GRealtimeMeshNullTexCoordVertexBuffer.VertexBufferSRV;	
 		}
 
-		// Bind all index buffers
 		BindIndexBuffer(bIsValid, ValidIndexRange, IndexBuffer, Buffers, FRealtimeMeshStreams::TrianglesStreamName);
 		bIsValid &= IndexBuffer != nullptr;
-		//BindIndexBuffer(bIsValid, ValidIndexRange, ReversedIndexBuffer, Buffers, FRealtimeMeshStreamNames::ReversedTrianglesStreamName, true);
-		//BindIndexBuffer(bIsValid, ValidIndexRange, DepthOnlyIndexBuffer, Buffers, FRealtimeMeshStreamNames::DepthOnlyTrianglesStreamName, true);
-		//BindIndexBuffer(bIsValid, ValidIndexRange, ReversedDepthOnlyIndexBuffer, Buffers, FRealtimeMeshStreamNames::ReversedDepthOnlyTrianglesStreamName, true);
-
-		// Update our valid range to the sum of the valid ranges
+		IndexBufferForDraw = IndexBuffer.Pin().Get();
+		ReversedIndexBufferForDraw = ReversedIndexBuffer.Pin().Get();
 
 		ReleaseResource();
 
@@ -361,7 +310,9 @@ namespace RealtimeMesh
 	{
 		LODParameter.Bind(ParameterMap, TEXT("SpeedTreeLODInfo"));
 		bAnySpeedTreeParamIsBound = LODParameter.IsBound() || ParameterMap.ContainsParameterAllocation(TEXT("SpeedTreeData"));
+#if !RMC_ENGINE_GPU_SKIN_PASSTHROUGH_IN_UNIFORM_BUFFER
 		GPUSkinPassThroughParameter.Bind(ParameterMap, TEXT("bIsGPUSkinPassThrough"));
+#endif
 	}
 
 	void FRealtimeMeshVertexFactoryShaderParameters::GetElementShaderBindings(
@@ -376,32 +327,29 @@ namespace RealtimeMesh
 		FVertexInputStreamArray& VertexStreams
 	) const
 	{
-		// Decode VertexFactoryUserData as VertexFactoryUniformBuffer
+		// VertexFactoryUserData optionally overrides the vertex factory uniform buffer.
 		const FRHIUniformBuffer* VertexFactoryUniformBuffer = static_cast<FRHIUniformBuffer*>(BatchElement.VertexFactoryUserData);
 
 		const FRealtimeMeshLocalVertexFactory* LocalVertexFactory = static_cast<const FRealtimeMeshLocalVertexFactory*>(VertexFactory);
 
-		if (LocalVertexFactory->SupportsManualVertexFetch(FeatureLevel) || UseGPUScene(GMaxRHIShaderPlatform, FeatureLevel))
+		if (LocalVertexFactory->SupportsManualVertexFetch(FeatureLevel) || UseGPUSceneForFeatureLevel(FeatureLevel))
 		{
 			if (!VertexFactoryUniformBuffer)
 			{
-				// No batch element override
 				VertexFactoryUniformBuffer = LocalVertexFactory->GetUniformBuffer();
 			}
 
 			ShaderBindings.Add(Shader->GetUniformBufferParameter<FLocalVertexFactoryUniformShaderParameters>(), VertexFactoryUniformBuffer);
 		}
 
-		// Prev-position / motion vectors: enable the passthrough velocity path only when this section
-		// has a PositionPrev stream. Always bind the *persistent* loose UB (created in InitRHI, so it is
-		// valid on every draw). It is stamped once per frame via UpdatePrevPositionFrame() from the
-		// per-frame compute-registry pass, so its FrameNumber holds THIS frame's View.Family->FrameCounter
-		// and the shader's gate (ResolvedView.FrameCounter == FrameNumber) matches — without allocating a
-		// single-frame UB per element/pass/view, and without baking a stale frame into cached static draws.
-		// Non-prev sections keep the gate closed (the buffer's FrameNumber stays ~0u until stamped).
-		const bool bUsePrevPosition = LocalVertexFactory->HasPrevPosition() && View != nullptr;
-		ShaderBindings.Add(GPUSkinPassThroughParameter, bUsePrevPosition ? 1u : 0u);
-#if RMC_ENGINE_ABOVE_5_6 // FGPUSkinPassThroughFactoryLooseParameters is 5.6+; motion-vector velocity path compiles out on 5.5
+		// Motion vectors: always bind the persistent loose uniform buffer. UpdatePrevPositionFrame stamps it
+		// with this frame's FrameCounter so the shader's frame check passes, without allocating a per-draw
+		// buffer or baking a stale frame into cached static draws. Unstamped buffers keep FrameNumber ~0u.
+#if !RMC_ENGINE_GPU_SKIN_PASSTHROUGH_IN_UNIFORM_BUFFER
+		// Set per factory, like the uniform buffer flag from 5.8: cached static draws are bound without a View.
+		ShaderBindings.Add(GPUSkinPassThroughParameter, LocalVertexFactory->HasPrevPosition() ? 1u : 0u);
+#endif
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
 		if (LocalVertexFactory->GetPrevPositionLooseUniformBuffer().IsValid())
 		{
 			ShaderBindings.Add(Shader->GetUniformBufferParameter<FGPUSkinPassThroughFactoryLooseParameters>(),
@@ -409,7 +357,7 @@ namespace RealtimeMesh
 		}
 #endif
 
-		//@todo - allow FMeshBatch to supply vertex streams (instead of requiring that they come from the vertex factory), and this userdata hack will no longer be needed for override vertex color
+		// UserData carries an override color vertex buffer (engine convention).
 		if (BatchElement.bUserDataIsColorVertexBuffer)
 		{
 			const FColorVertexBuffer* OverrideColorVertexBuffer = (FColorVertexBuffer*)BatchElement.UserData;
@@ -441,12 +389,9 @@ namespace RealtimeMesh
 		}
 	}
 
-	/**
-	 * Should we cache the material's shadertype on this platform with this vertex factory? 
-	 */
 	bool FRealtimeMeshLocalVertexFactory::ShouldCompilePermutation(const FVertexFactoryShaderPermutationParameters& Parameters)
 	{
-		// Only compile this permutation inside the editor - it's not applicable in games, but occasionally the editor needs it.
+		// UI materials only need this in the editor.
 		if (Parameters.MaterialParameters.MaterialDomain == MD_UI)
 		{
 			return !!WITH_EDITOR;
@@ -464,23 +409,22 @@ namespace RealtimeMesh
 			OutEnvironment.SetDefineIfUnset(TEXT("MANUAL_VERTEX_FETCH"), TEXT("1"));
 		}
 		
-		const bool bVFSupportsPrimtiveSceneData = Parameters.VertexFactoryType->SupportsPrimitiveIdStream() && UseGPUScene(
-			Parameters.Platform, GetMaxSupportedFeatureLevel(Parameters.Platform));
-		OutEnvironment.SetDefine(TEXT("VF_SUPPORTS_PRIMITIVE_SCENE_DATA"), bVFSupportsPrimtiveSceneData);
+		OutEnvironment.SetDefine(TEXT("VF_SUPPORTS_PRIMITIVE_SCENE_DATA"), VertexFactoryTypeUsesGPUScene(Parameters.VertexFactoryType, Parameters.Platform));
 		OutEnvironment.SetDefine(TEXT("RAY_TRACING_DYNAMIC_MESH_IN_LOCAL_SPACE"), TEXT("1"));
 
-		// Compile in the prev-position path so a section with a PositionPrev stream produces motion
-		// vectors (reuses the engine's GPU-skin-passthrough velocity path; gated at runtime by
-		// bIsGPUSkinPassThrough so it's inert for normal sections).
+		// Prev-position motion vectors; inert at runtime unless bIsGPUSkinPassThrough is set. Not on 5.5: there the
+		// pass-through reads its buffers from the LocalVF loose parameters, which RMC doesn't bind, so a draw with
+		// the flag set reads a null descriptor (a crash on Vulkan). 5.5 has no deformation motion vectors anyway.
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
 		OutEnvironment.SetDefine(TEXT("SUPPORT_GPUSKIN_PASSTHROUGH"), 1);
+#endif
 	}
 
 	void FRealtimeMeshLocalVertexFactory::ValidateCompiledResult(const FVertexFactoryType* Type, EShaderPlatform Platform, const FShaderParameterMap& ParameterMap,
 	                                                             TArray<FString>& OutErrors)
 	{
-		if (Type->SupportsPrimitiveIdStream()
-			&& UseGPUScene(Platform, GetMaxSupportedFeatureLevel(Platform))
-			&& !IsMobilePlatform(Platform) // On mobile VS may use PrimtiveUB while GPUScene is enabled
+		if (VertexFactoryTypeUsesGPUScene(Type, Platform)
+			&& !IsMobilePlatform(Platform) // On mobile VS may use PrimitiveUB while GPUScene is enabled
 			&& ParameterMap.ContainsParameterAllocation(FPrimitiveUniformShaderParameters::FTypeInfo::GetStructMetadata()->GetShaderVariableName()))
 		{
 			OutErrors.AddUnique(*FString::Printf(
@@ -517,6 +461,59 @@ namespace RealtimeMesh
 		}
 	}
 
+	namespace
+	{
+		// Render thread only. Keyed by address, so queuing a factory again is a lookup; the weak pointer tells a live
+		// factory from a new one at a reused address (adding replaces it).
+		TMap<const FRealtimeMeshVertexFactory*, TWeakPtr<FRealtimeMeshVertexFactory>>& PendingPrevPositionStamps()
+		{
+			static TMap<const FRealtimeMeshVertexFactory*, TWeakPtr<FRealtimeMeshVertexFactory>> Pending;
+			return Pending;
+		}
+
+		// Only a world's view extension drains the queue, so while nothing renders, dead factories are dropped once it
+		// outgrows this.
+		constexpr int32 MinPendingStampsBeforePrune = 1024;
+		int32 GPendingStampsPruneThreshold = MinPendingStampsBeforePrune;
+	}
+
+	void QueuePrevPositionFrameStamp(const TSharedPtr<FRealtimeMeshVertexFactory>& VertexFactory)
+	{
+		check(IsInRenderingThread());
+		if (VertexFactory.IsValid())
+		{
+			auto& Pending = PendingPrevPositionStamps();
+			Pending.Add(VertexFactory.Get(), VertexFactory);
+			if (Pending.Num() > GPendingStampsPruneThreshold)
+			{
+				for (auto It = Pending.CreateIterator(); It; ++It)
+				{
+					if (!It->Value.IsValid())
+					{
+						It.RemoveCurrent();
+					}
+				}
+				GPendingStampsPruneThreshold = FMath::Max(MinPendingStampsBeforePrune, Pending.Num() * 2);
+			}
+		}
+	}
+
+	void ApplyQueuedPrevPositionFrameStamps(FRHICommandListBase& RHICmdList, uint32 FrameCounter)
+	{
+		check(IsInRenderingThread());
+		const TMap<const FRealtimeMeshVertexFactory*, TWeakPtr<FRealtimeMeshVertexFactory>> Pending = MoveTemp(PendingPrevPositionStamps());
+		PendingPrevPositionStamps().Reset();
+		GPendingStampsPruneThreshold = MinPendingStampsBeforePrune;
+		for (const auto& Entry : Pending)
+		{
+			if (const TSharedPtr<FRealtimeMeshVertexFactory> VertexFactory = Entry.Value.Pin(); VertexFactory.IsValid() && VertexFactory->IsInitialized())
+			{
+				// Buffer set proxies queue only the factories FRealtimeMeshContext::CreateVertexFactory makes, which are Local ones.
+				static_cast<FRealtimeMeshLocalVertexFactory&>(*VertexFactory).UpdatePrevPositionFrame(RHICmdList, FrameCounter);
+			}
+		}
+	}
+
 	void FRealtimeMeshLocalVertexFactory::GetVertexElements(ERHIFeatureLevel::Type FeatureLevel, EVertexInputStreamType InputStreamType, bool bSupportsManualVertexFetch,
 		FDataType& Data, FVertexDeclarationElementList& Elements)
 	{
@@ -524,7 +521,7 @@ namespace RealtimeMesh
 		int32 ColorStreamIndex;
 		GetVertexElements(FeatureLevel, InputStreamType, bSupportsManualVertexFetch, Data, Elements, VertexStreams, ColorStreamIndex);
 
-		// For ES3.1 attribute ID needs to be done differently
+		// ES3.1 would need a different attribute ID.
 		check(FeatureLevel > ERHIFeatureLevel::ES3_1);
 		Elements.Add(FVertexElement(VertexStreams.Num(), 0, VET_UInt, 13, 0, true));
 	}
@@ -533,15 +530,12 @@ namespace RealtimeMesh
 	{
 		SCOPED_LOADTIMER(FLocalVertexFactory_InitRHI);
 
-		// We create different streams based on feature level
 		check(HasValidFeatureLevel());
 
-		// VertexFactory needs to be able to support max possible shader platform and feature level
-		// in case if we switch feature level at runtime.
-		const bool bCanUseGPUScene = UseGPUScene(GMaxRHIShaderPlatform, GMaxRHIFeatureLevel);
+		// Use the max platform/feature level in case the feature level switches at runtime.
+		const bool bCanUseGPUScene = UseGPUSceneForFeatureLevel(GMaxRHIFeatureLevel);
 
-		// If the vertex buffer containing position is not the same vertex buffer containing the rest of the data,
-		// then initialize PositionStream and PositionDeclaration.
+		// Separate position buffer: also build the position-only declarations.
 		if (Data.PositionComponent.VertexBuffer != Data.TangentBasisComponents[0].VertexBuffer)
 		{
 			auto AddDeclaration = [this](EVertexInputStreamType InputStreamType, bool bAddNormal)
@@ -554,7 +548,7 @@ namespace RealtimeMesh
 				{
 					StreamElements.Add(AccessStreamComponent(Data.TangentBasisComponents[1], 2, InputStreamType));
 				}
-				AddPrimitiveIdStreamElement(InputStreamType, StreamElements, 1, 1);
+				RMC_ADD_PRIMITIVE_ID_STREAM_ELEMENT(InputStreamType, StreamElements, 1);
 				InitDeclaration(StreamElements, InputStreamType);
 			};
 
@@ -568,7 +562,7 @@ namespace RealtimeMesh
 			
 		GetVertexElements(GetFeatureLevel(), EVertexInputStreamType::Default, bUseManualVertexFetch, Data, Elements, Streams, ColorStreamIndex);
 		
-		AddPrimitiveIdStreamElement(EVertexInputStreamType::Default, Elements, 13, 13);
+		RMC_ADD_PRIMITIVE_ID_STREAM_ELEMENT(EVertexInputStreamType::Default, Elements, 13);
 		check(Streams.Num() > 0);
 
 		InitDeclaration(Elements);
@@ -580,10 +574,9 @@ namespace RealtimeMesh
 			UniformBuffer = CreateRealtimeMeshVFUniformBuffer(this, Data.LODLightmapDataIndex);
 		}
 
-		// Always create the prev-position loose UB so the SUPPORT_GPUSKIN_PASSTHROUGH path has a valid
-		// binding on every draw. FrameNumber = -1 keeps the velocity gate closed until a PositionPrev
-		// stream is present and the driver stamps the current frame.
-#if RMC_ENGINE_ABOVE_5_6 // FGPUSkinPassThroughFactoryLooseParameters is 5.6+; motion-vector velocity path compiles out on 5.5
+		// Always created so SUPPORT_GPUSKIN_PASSTHROUGH has a valid binding; FrameNumber ~0u disables
+		// velocity until UpdatePrevPositionFrame stamps a frame.
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
 		{
 			FGPUSkinPassThroughFactoryLooseParameters LooseParams;
 			LooseParams.FrameNumber = ~0u;
@@ -599,7 +592,7 @@ namespace RealtimeMesh
 
 	void FRealtimeMeshLocalVertexFactory::UpdatePrevPositionFrame(FRHICommandListBase& RHICmdList, uint32 FrameCounter)
 	{
-#if RMC_ENGINE_ABOVE_5_6 // FGPUSkinPassThroughFactoryLooseParameters is 5.6+; on 5.5 this is a no-op (no motion vectors)
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
 		if (!bHasPrevPosition || !PrevPositionLooseUniformBuffer.IsValid())
 		{
 			return;
@@ -626,10 +619,8 @@ namespace RealtimeMesh
 		}
 
 #if !WITH_EDITOR
-	// Can't rely on manual vertex fetch in the editor to not add the unused elements because vertex factories created
-	// with manual vertex fetch support can somehow still be used when booting up in for example ES3.1 preview mode
-	// The vertex factories are then used during mobile rendering and will cause PSO creation failure.
-	// First need to fix invalid usage of these vertex factories before this can be enabled again. (UE-165187)
+	// In the editor, manual-vertex-fetch factories can still be used by ES3.1 preview rendering, so
+	// always add the elements there or PSO creation fails (engine issue UE-165187).
 	if (!bSupportsManualVertexFetch)
 #endif // WITH_EDITOR
 		{
@@ -655,8 +646,7 @@ namespace RealtimeMesh
 			}
 			else
 			{
-				// If the mesh has no color component, set the null color buffer on a new stream with a stride of 0.
-				// This wastes 4 bytes per vertex, but prevents having to compile out twice the number of vertex factories.
+				// Zero-stride null color, so no separate no-color permutation is needed.
 				FVertexStreamComponent NullColorComponent(&GNullColorVertexBuffer, 0, 0, VET_Color, EVertexStreamUsage::ManualFetch);		
 				Elements.Add(AccessStreamComponent(NullColorComponent, 3, InOutStreams));
 			}
@@ -676,7 +666,7 @@ namespace RealtimeMesh
 				}
 			}
 
-			// Fill PreSkinPosition slot for GPUSkinPassThrough vertex factory, or else use a dummy buffer.
+			// PreSkinPosition slot for GPU skin passthrough, or a dummy buffer.
 			FVertexStreamComponent NullComponent(&GNullVertexBuffer, 0, 0, VET_Float4);
 			Elements.Add(AccessStreamComponent(VFData.PreSkinPositionComponent.VertexBuffer ? VFData.PreSkinPositionComponent : NullComponent, 14, InOutStreams));
 
@@ -694,7 +684,7 @@ namespace RealtimeMesh
 	void FRealtimeMeshLocalVertexFactory::ReleaseRHI()
 	{
 		UniformBuffer.SafeRelease();
-#if RMC_ENGINE_ABOVE_5_6 // FGPUSkinPassThroughFactoryLooseParameters is 5.6+; motion-vector velocity path compiles out on 5.5
+#if RMC_ENGINE_HAS_DEFORMATION_MOTION_VECTORS
 		PrevPositionLooseUniformBuffer.SafeRelease();
 #endif
 		CurrentPositionSRV.SafeRelease();
@@ -736,7 +726,7 @@ IMPLEMENT_VERTEX_FACTORY_TYPE(FRealtimeMeshLocalVertexFactory, "/Engine/Private/
                               | EVertexFactoryFlags::SupportsPrecisePrevWorldPos
                               | EVertexFactoryFlags::SupportsPositionOnly
                               | EVertexFactoryFlags::SupportsCachingMeshDrawCommands
-                              | EVertexFactoryFlags::SupportsPrimitiveIdStream
+                              | VertexFactorySupportsGPUSceneFlag
 							  | EVertexFactoryFlags::SupportsRayTracing
                               | EVertexFactoryFlags::SupportsRayTracingDynamicGeometry
                               | EVertexFactoryFlags::SupportsManualVertexFetch

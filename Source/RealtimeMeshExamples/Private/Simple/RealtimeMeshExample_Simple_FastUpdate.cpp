@@ -3,13 +3,14 @@
 #include "Simple/RealtimeMeshExample_Simple_FastUpdate.h"
 #include "RealtimeMeshSimple.h"
 #include "Core/RealtimeMeshBuilder.h"
+#include "Mesh/RealtimeMeshBasicShapeTools.h"
 #include "Core/RealtimeMeshBufferSetConfig.h"
 
 using namespace RealtimeMesh;
 
 namespace
 {
-	// Single section group, reused across the build + every animated update.
+	// Single buffer set, reused across the build + every animated update.
 	FRealtimeMeshBufferSetKey GetGroupKey()
 	{
 		return FRealtimeMeshBufferSetKey::Create(0, FName("FastUpdate"));
@@ -32,7 +33,7 @@ ARealtimeMeshExample_Simple_FastUpdate::ARealtimeMeshExample_Simple_FastUpdate()
 
 	Description = NSLOCTEXT("RealtimeMeshExamples", "Simple_FastUpdate",
 		"URealtimeMeshSimple: a Dynamic grid animated in place via EditMeshInPlace / "
-		"EditMeshInPlaceRanged (fast path — no realloc, no republish).");
+		"EditMeshInPlaceRanged (fast path: no realloc, no republish).");
 }
 
 void ARealtimeMeshExample_Simple_FastUpdate::OnConstruction(const FTransform& Transform)
@@ -87,73 +88,32 @@ void ARealtimeMeshExample_Simple_FastUpdate::Tick(float DeltaTime)
 
 void ARealtimeMeshExample_Simple_FastUpdate::BuildInitialMesh()
 {
-	URealtimeMeshSimple* RealtimeMesh = Cast<URealtimeMeshSimple>(GetRealtimeMeshComponent()->GetRealtimeMesh());
+	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->TryGetRealtimeMeshAs<URealtimeMeshSimple>();
 	if (!RealtimeMesh)
 	{
 		return;
 	}
 
-	const FRealtimeMeshBufferSetKey GroupKey = GetGroupKey();
-	if (RealtimeMesh->GetSectionGroups(FRealtimeMeshLODKey(0)).Contains(GroupKey))
-	{
-		// Already built (e.g. a redundant OnConstruction); leave it for the in-place path.
-		return;
-	}
-
+	// A flat grid; the in-place updates drive Z from here on. Its vertices come in rows, which is what lets
+	// AnimateMiddleBand update a band of rows as one contiguous vertex range.
 	FRealtimeMeshStreamSet StreamSet;
-	TRealtimeMeshBuilderLocal<uint32, FPackedNormal, FVector2DHalf, 1> Builder(StreamSet);
-	Builder.EnableTangents();
-	Builder.EnableTexCoords();
-	Builder.EnableColors();
-
-	const int32 Width = GridSize + 1;
-	for (int32 Y = 0; Y < Width; ++Y)
-	{
-		for (int32 X = 0; X < Width; ++X)
-		{
-			const float XPos = (X - GridSize * 0.5f) * Spacing;
-			const float YPos = (Y - GridSize * 0.5f) * Spacing;
-
-			// Flat to start; the in-place updates drive Z from here on.
-			Builder.AddVertex(FVector3f(XPos, YPos, 0.0f))
-				.SetNormalAndTangent(FVector3f(0.0f, 0.0f, 1.0f), FVector3f(1.0f, 0.0f, 0.0f))
-				.SetTexCoord(FVector2f(X / static_cast<float>(GridSize), Y / static_cast<float>(GridSize)))
-				.SetColor(FColor::White);
-		}
-	}
-
-	for (int32 Y = 0; Y < GridSize; ++Y)
-	{
-		for (int32 X = 0; X < GridSize; ++X)
-		{
-			const int32 BottomLeft = Y * Width + X;
-			const int32 BottomRight = BottomLeft + 1;
-			const int32 TopLeft = BottomLeft + Width;
-			const int32 TopRight = TopLeft + 1;
-
-			Builder.AddTriangle(BottomLeft, TopLeft, TopRight);
-			Builder.AddTriangle(BottomLeft, TopRight, BottomRight);
-		}
-	}
+	URealtimeMeshBasicShapeTools::AppendGridMesh(StreamSet, FVector2f(GridSize * Spacing * 0.5f), FIntPoint(GridSize, GridSize));
 
 	// Dynamic draw type → BUF_Dynamic buffers → the in-place fast path is eligible.
-	RealtimeMesh->CreateBufferSet(GroupKey, StreamSet, FRealtimeMeshBufferSetConfig(ERealtimeMeshSectionDrawType::Dynamic));
+	RealtimeMesh->CreateBufferSet(GetGroupKey(), MoveTemp(StreamSet), FRealtimeMeshBufferSetConfig(ERealtimeMeshSectionDrawType::Dynamic));
 }
 
 void ARealtimeMeshExample_Simple_FastUpdate::AnimateFullGrid(float Time)
 {
-	URealtimeMeshSimple* RealtimeMesh = Cast<URealtimeMeshSimple>(GetRealtimeMeshComponent()->GetRealtimeMesh());
+	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->TryGetRealtimeMeshAs<URealtimeMeshSimple>();
 	if (!RealtimeMesh)
 	{
 		return;
 	}
 
-	const int32 Width = GridSize + 1;
-
-	// EditMeshInPlace edits the section group's CPU streams in place; eligible vertex
-	// streams on a Dynamic group are then uploaded via RHILockBuffer with no realloc
-	// and no new proxy version.
-	RealtimeMesh->EditMeshInPlace(GetGroupKey(), [Time, Width](FRealtimeMeshStreamSet& Streams) -> TSet<FRealtimeMeshStreamKey>
+	// EditMeshInPlace edits the CPU streams in place; on a Dynamic group the changed
+	// streams are then uploaded into the existing GPU buffers with no reallocation.
+	RealtimeMesh->EditMeshInPlace(GetGroupKey(), [Time](FRealtimeMeshStreamSet& Streams) -> TSet<FRealtimeMeshStreamKey>
 	{
 		FRealtimeMeshStream* Positions = Streams.Find(FRealtimeMeshStreams::Position);
 		if (!Positions)
@@ -164,10 +124,8 @@ void ARealtimeMeshExample_Simple_FastUpdate::AnimateFullGrid(float Time)
 		TRealtimeMeshStreamBuilder<FVector3f, void> Position(*Positions);
 		for (int32 Index = 0; Index < Position.Num(); ++Index)
 		{
-			const int32 X = Index % Width;
-			const int32 Y = Index / Width;
 			FVector3f Vertex = Position.GetValue(Index);
-			Vertex.Z = WaveZ((X - GridSize * 0.5f) * Spacing, (Y - GridSize * 0.5f) * Spacing, Time);
+			Vertex.Z = WaveZ(Vertex.X, Vertex.Y, Time);
 			Position.Set(Index, Vertex);
 		}
 
@@ -177,7 +135,7 @@ void ARealtimeMeshExample_Simple_FastUpdate::AnimateFullGrid(float Time)
 
 void ARealtimeMeshExample_Simple_FastUpdate::AnimateMiddleBand(float Time)
 {
-	URealtimeMeshSimple* RealtimeMesh = Cast<URealtimeMeshSimple>(GetRealtimeMeshComponent()->GetRealtimeMesh());
+	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->TryGetRealtimeMeshAs<URealtimeMeshSimple>();
 	if (!RealtimeMesh)
 	{
 		return;
@@ -191,10 +149,10 @@ void ARealtimeMeshExample_Simple_FastUpdate::AnimateMiddleBand(float Time)
 	const int32 VertexStart = FirstRow * Width;
 	const int32 VertexEnd = LastRow * Width;                 // half-open [start, end)
 
-	// EditMeshInPlaceRanged uploads ONLY the returned element range. The top and bottom
-	// bands are never written, so they stay flat — making the partial update visible.
+	// EditMeshInPlaceRanged uploads only the returned element range. The top and bottom
+	// bands are never written, so they stay flat, which makes the partial update visible.
 	RealtimeMesh->EditMeshInPlaceRanged(GetGroupKey(),
-		[Time, Width, VertexStart, VertexEnd](FRealtimeMeshStreamSet& Streams) -> TMap<FRealtimeMeshStreamKey, FInt32Range>
+		[Time, VertexStart, VertexEnd](FRealtimeMeshStreamSet& Streams) -> TMap<FRealtimeMeshStreamKey, FInt32Range>
 	{
 		TMap<FRealtimeMeshStreamKey, FInt32Range> Updated;
 
@@ -207,10 +165,8 @@ void ARealtimeMeshExample_Simple_FastUpdate::AnimateMiddleBand(float Time)
 		TRealtimeMeshStreamBuilder<FVector3f, void> Position(*Positions);
 		for (int32 Index = VertexStart; Index < VertexEnd; ++Index)
 		{
-			const int32 X = Index % Width;
-			const int32 Y = Index / Width;
 			FVector3f Vertex = Position.GetValue(Index);
-			Vertex.Z = WaveZ((X - GridSize * 0.5f) * Spacing, (Y - GridSize * 0.5f) * Spacing, Time);
+			Vertex.Z = WaveZ(Vertex.X, Vertex.Y, Time);
 			Position.Set(Index, Vertex);
 		}
 

@@ -19,21 +19,18 @@ namespace RealtimeMesh
 		FRealtimeMeshStreamRange StreamRange;
 		FRealtimeMeshDrawMask DrawMask;
 
-		// Index of the buffer set this section reads from, within the same LOD.
-		// Mutable — a section can be reassigned to a different buffer set by writing
-		// this field. Set via SetBufferSetIndex (or the convenience SetBufferSet that
-		// takes a key). Default is INDEX_NONE; LOD::CreateSectionIfNotExists will
-		// initialize it from the legacy SG key when the section is created
-		// via the old API so existing callers continue to work.
+		// Buffer set (within the same LOD) this section draws from; can be rebound at any time.
 		int32 BufferSetIndex;
 
+		// Only for the deprecated IsRangeDirty.
 		bool bRangeChanged;
 
-		// Optional GPU-driven indirect draw. When IndirectArgsBuffer is set, the section renders
-		// with NumPrimitives==0 so the engine sources the index count from this buffer (a compute
-		// pass decides the count). The buffer holds an FRHIDrawIndexedIndirectParameters at the
-		// given byte offset. The section's StreamRange must cover the allocated buffer capacity so
-		// the GPU-decided draw stays in bounds. Null = normal CPU-counted draw.
+		// Rebound or reset since the last UpdateCachedState: the LOD's render lists have to be built again.
+		bool bLayoutChanged = false;
+
+		// Optional GPU-driven indirect draw (FRHIDrawIndexedIndirectParameters at a byte offset); null
+		// means a normal CPU-counted draw. StreamRange must cover the full buffer capacity so the
+		// GPU-decided draw stays in bounds.
 		FBufferRHIRef IndirectArgsBuffer;
 		uint32 IndirectArgsOffset;
 
@@ -41,11 +38,7 @@ namespace RealtimeMesh
 		FRealtimeMeshSectionProxy(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshSectionKey InKey);
 		virtual ~FRealtimeMeshSectionProxy();
 
-		/**
-		 * Produce an independent clone used to populate a published snapshot.
-		 * The section is a pure value type (config + range + draw mask), so a shallow
-		 * copy via the copy constructor suffices.
-		 */
+		/** Independent copy for a published snapshot (sections are plain values, so a shallow copy). */
 		TSharedRef<FRealtimeMeshSectionProxy> Clone() const;
 
 		const FRealtimeMeshSectionKey& GetKey() const { return Key; }
@@ -54,33 +47,48 @@ namespace RealtimeMesh
 		int32 GetMaterialSlot() const { return Config.MaterialSlot; }
 		FRealtimeMeshDrawMask GetDrawMask() const { return DrawMask; }
 
+		UE_DEPRECATED(5.8, "Unused: nothing reads it. Compare GetStreamRange with the range you last used instead.")
 		bool IsRangeDirty() const { return bRangeChanged; }
 
-		// Buffer-set reference accessors. The buffer set this section uses can be
-		// changed at any time — callers do not need to recreate the section to
-		// rebind it.
 		int32 GetBufferSetIndex() const { return BufferSetIndex; }
 		FRealtimeMeshBufferSetKey GetBufferSetKey() const
 		{
 			return FRealtimeMeshBufferSetKey::Create(Key.LOD(), BufferSetIndex);
 		}
-		void SetBufferSetIndex(int32 InBufferSetIndex) { BufferSetIndex = InBufferSetIndex; }
-		void SetBufferSet(const FRealtimeMeshBufferSetKey& InBufferSet) { BufferSetIndex = InBufferSet.Index(); }
+		void SetBufferSetIndex(int32 InBufferSetIndex) { bLayoutChanged |= BufferSetIndex != InBufferSetIndex; BufferSetIndex = InBufferSetIndex; }
+		void SetBufferSet(const FRealtimeMeshBufferSetKey& InBufferSet) { SetBufferSetIndex(InBufferSet.Index()); }
+
+		/** Rebound or reset since the last UpdateCachedState. */
+		bool HasLayoutChanged() const { return bLayoutChanged; }
 
 		void UpdateConfig(const FRealtimeMeshSectionConfig& NewConfig);
 		void UpdateStreamRange(const FRealtimeMeshStreamRange& NewStreamRange);
 
-		// GPU-driven indirect draw. InArgsBuffer must be created with BUF_DrawIndirect and hold an
-		// FRHIDrawIndexedIndirectParameters at InOffset. Pass nullptr (or call ClearIndirectArgs)
-		// to return to a normal CPU-counted draw.
+		// InArgsBuffer needs BUF_DrawIndirect and an FRHIDrawIndexedIndirectParameters at InOffset.
+		// Pass nullptr (or call ClearIndirectArgs) to return to a CPU-counted draw.
 		void SetIndirectArgs(const FBufferRHIRef& InArgsBuffer, uint32 InOffset = 0) { IndirectArgsBuffer = InArgsBuffer; IndirectArgsOffset = InOffset; }
 		void ClearIndirectArgs() { IndirectArgsBuffer = nullptr; IndirectArgsOffset = 0; }
 		bool HasIndirectArgs() const { return IndirectArgsBuffer.IsValid(); }
+		const FBufferRHIRef& GetIndirectArgsBuffer() const { return IndirectArgsBuffer; }
 
+		// Usage of CreateIndirectArgsBuffer's buffers, as FRDGBufferDesc::CreateIndirectDesc gives it: DrawIndirect alone
+		// has no Vulkan alignment category and asserts.
+		static constexpr EBufferUsageFlags IndirectArgsBufferUsage = EBufferUsageFlags::Static | EBufferUsageFlags::DrawIndirect
+			| EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource | EBufferUsageFlags::VertexBuffer;
+
+		/**
+		 * Creates a buffer for SetIndirectArgs holding InitialArgs (FRHIDrawIndexedIndirectParameters entries as
+		 * uint32s; not empty). Compute shaders can also write it through a UAV. Render thread.
+		 */
+		static FBufferRHIRef CreateIndirectArgsBuffer(FRHICommandListBase& RHICmdList, TConstArrayView<uint32> InitialArgs,
+			const TCHAR* DebugName = TEXT("RealtimeMeshIndirectArgs"));
+
+		/** Fills the batch element's range. Call it after the buffer set's InitializeMeshBatch, which sets the index buffer. */
 		bool InitializeMeshBatch(FMeshBatch& MeshBatch, FRHIUniformBuffer* PrimitiveUniformBuffer) const;
 
 
 		void UpdateCachedState(FRealtimeMeshBufferSetProxy& ParentGroup);
+		void UpdateCachedState(const FRealtimeMeshBufferSetProxy& ParentGroup);
 		void Reset();
 	};
 }

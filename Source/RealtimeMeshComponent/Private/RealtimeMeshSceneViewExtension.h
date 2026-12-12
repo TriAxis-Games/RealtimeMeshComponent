@@ -9,7 +9,7 @@
 class UWorld;
 
 /*
- * We use this extension to manage exactly when updates are processed to the RMC.
+ * Per-world view extension that broadcasts OnRealtimeMeshPreRenderFrame before the base pass.
  */
 class FRealtimeMeshSceneViewExtension final : public FWorldSceneViewExtension
 {

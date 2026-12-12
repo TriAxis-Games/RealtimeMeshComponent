@@ -8,13 +8,10 @@
 #include "RealtimeMeshExample_Simple_ComponentSetup.generated.h"
 
 /**
- * Shows how to wire up a URealtimeMeshComponent by hand on a plain AActor — the
- * setup that ARealtimeMeshActor normally does for you (mobility, collision
- * profile, root component). Use this when you're adding a RealtimeMesh to your
- * own actor rather than subclassing ARealtimeMeshActor.
- *
- * This one deliberately does NOT derive from ARealtimeMeshExampleActor, since the
- * whole point is to create the component manually.
+ * Sets up a URealtimeMeshComponent by hand on a plain AActor (root component,
+ * mobility, collision profile), which ARealtimeMeshActor normally does for you.
+ * Use this pattern when adding a RealtimeMesh to your own actor. It deliberately
+ * doesn't derive from ARealtimeMeshExampleActor.
  */
 UCLASS(ClassGroup = (RealtimeMesh))
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_ComponentSetup : public AActor

@@ -7,7 +7,6 @@
 #include "RealtimeMeshCollisionLibrary.h"
 #include "Interfaces/Interface_CollisionDataProvider.h"
 #include "Templates/Function.h"
-#include "Tickable.h"
 #include "RealtimeMesh.generated.h"
 
 
@@ -29,6 +28,12 @@ private:
 
 public:
 	FBoundsChangedEvent& OnBoundsChanged() { return BoundsChangedEvent; }
+	/**
+	 * Game thread, after the mesh's render data changed. bShouldProxyRecreate is true when components must recreate
+	 * their scene proxies (URealtimeMeshComponent does). False means the scene proxies take the new version
+	 * themselves, between frames or at a static mesh regather they ask for, and recreate themselves if that doesn't
+	 * happen within a few frames: a listener doesn't have to do anything for them to draw it.
+	 */
 	FRenderDataChangedEvent& OnRenderDataChanged() { return RenderDataChangedEvent; }
 	FCollisionBodyUpdated& OnCollisionBodyUpdated() { return CollisionBodyUpdatedEvent; }
 
@@ -38,6 +43,9 @@ protected:
 	void BroadcastCollisionBodyUpdatedEvent(UBodySetup* NewBodySetup);
 
 	void DispatchToGameThread(TUniqueFunction<void(URealtimeMesh*)>&& Func);
+
+	// SlotNameLookup is transient; rebuild it from MaterialSlots after loading or duplication.
+	void RebuildSlotNameLookup();
 
 	void Initialize(const TSharedRef<RealtimeMesh::FRealtimeMeshContext>& InContext,
 	                const RealtimeMesh::FRealtimeMeshRef& InMesh);
@@ -56,8 +64,12 @@ protected:
 	TObjectPtr<UBodySetup> BodySetup;
 	TArray<FRealtimeMeshCollisionMeshCookedUVData> UVData;
 
-	/* Currently applied collision version, used for ignoring old cooks in async */
+	/* Currently applied collision version; older async cooks are ignored. */
 	int32 CurrentCollisionVersion;
+
+	/* Shapes the body setup's bodies have before its triangle meshes (the simple shapes, when the engine makes them). */
+	int32 CollisionTriangleMeshShapeOffset = 0;
+	bool bWarnedAboutShapeCount = false;
 
 public:
 	/** The FRealtimeMesh data container backing this object. */
@@ -67,43 +79,40 @@ public:
 	template <typename MeshType>
 	TSharedRef<MeshType> GetMeshAs() const { return StaticCastSharedRef<MeshType>(MeshRef.ToSharedRef()); }
 
-	/**
-	 * Get the body setup associated with the RealtimeMesh.
-	 *
-	 * @return The body setup associated with the RealtimeMesh.
-	 */
+	/** The current collision body setup (may be null). */
 	UBodySetup* GetBodySetup() const { return BodySetup; }
 
 	/**
-	 * Get the UV position for the supplied hit location.
-	 * 
-	 * @return The UV coordinate for the hit.
+	 * Get the UV at a hit location. Requires Support UV From Hit Results in project physics settings.
+	 * ElementIndex is the hit's ElementIndex (the shape hit) on a body of this mesh that isn't welded to another;
+	 * URealtimeMeshCollisionTools::FindCollisionUVRealtimeMesh also handles welded bodies.
+	 *
+	 * @return True if a UV was found.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	bool CalcTexCoordAtLocation(const FVector& BodySpaceLocation, int32 ElementIndex, int32 FaceIndex, int32 UVChannel, FVector2D& UV) const;
+
+	/** As CalcTexCoordAtLocation, for the body setup's triangle mesh TriangleMeshIndex (its index in TriMeshGeometries). */
+	bool CalcTexCoordAtLocationOnTriangleMesh(const FVector& BodySpaceLocation, int32 TriangleMeshIndex, int32 FaceIndex, int32 UVChannel, FVector2D& UV) const;
 
 
 	/**
 	 * Reset the RealtimeMesh, clearing its geometry, material slots, collision and UV data.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	virtual void Reset();
 
-	/**
-	 * Retrieves the local bounds of the RealtimeMesh.
-	 *
-	 * @return the local bounds as a FBoxSphereBounds object.
-	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	/** Get the local-space bounds of the mesh. */
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	virtual FBoxSphereBounds GetLocalBounds() const;
 
 	/**
-	 * Implement in Blueprint or a subclass to populate TargetMesh's geometry. Called when the
-	 * mesh is (re)generated.
+	 * Never called by the plugin, so a Blueprint implementation of it never runs. To build geometry when an
+	 * actor is (re)constructed, implement ARealtimeMeshActor::OnGenerateMesh instead.
 	 *
 	 * @param TargetMesh The RealtimeMesh being generated.
 	 */
-	UFUNCTION(BlueprintCallable, BlueprintImplementableEvent, Category = "Components|RealtimeMesh|Events")
+	UFUNCTION(BlueprintCallable, BlueprintImplementableEvent, Category = "RealtimeMesh|Mesh|Events", meta = (DeprecatedFunction, DeprecationMessage = "Never called by the plugin. Implement OnGenerateMesh on ARealtimeMeshActor instead."))
 	void OnGenerateMesh(URealtimeMesh* TargetMesh);
 
 
@@ -113,7 +122,7 @@ public:
 	 * @param Config The configuration for the level of detail.
 	 * @return The key for the added level of detail.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	FRealtimeMeshLODKey AddLOD(const FRealtimeMeshLODConfig& Config);
 
 	/**
@@ -122,10 +131,10 @@ public:
 	 * @param LODKey The key of the level of detail to update.
 	 * @param Config The updated configuration for the level of detail.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	void UpdateLODConfig(FRealtimeMeshLODKey LODKey, const FRealtimeMeshLODConfig& Config);
 
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	void RemoveTrailingLOD();
 
 
@@ -133,27 +142,19 @@ public:
 	 * Set up a material slot for the Realtime Mesh.
 	 *
 	 * @param MaterialSlot The slot index for the material.
-	 * @param SlotName The name of the material slot.
+	 * @param SlotName The name of the material slot. None makes an unnamed slot (not found by GetMaterialIndex).
 	 * @param InMaterial The material to be assigned to the slot.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	void SetupMaterialSlot(int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial = nullptr);
 
 	/**
-	 * Set the number of material slots for the Realtime Mesh.
-	 *
-	 * When NewNumSlots is less than the current count, the trailing slots are trimmed and any of
-	 * their names are removed from the slot-name lookup. When greater, the list is grown with empty
-	 * (unnamed/None) slots for symmetry.
-	 *
-	 * Note: any sections that still reference a material slot trimmed away by a shrink will render
-	 * with the engine default material (UMaterial::GetDefaultMaterial) rather than error out. This
-	 * graceful fallback is intentional, so shrinking the slot count below a live section's slot
-	 * index degrades that section's appearance instead of breaking rendering.
+	 * Set the number of material slots. Shrinking removes trailing slots and their names; growing adds
+	 * unnamed empty slots. Sections that reference a removed slot render with the default material.
 	 *
 	 * @param NewNumSlots The desired number of material slots.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	void SetNumMaterialSlots(int32 NewNumSlots);
 
 	/**
@@ -162,15 +163,16 @@ public:
 	 * @param MaterialSlotName The name of the material slot.
 	 * @return The index of the material slot. Returns INDEX_NONE if the material slot does not exist.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	int32 GetMaterialIndex(FName MaterialSlotName) const;
 
 	/**
-	 * Get the name of the material slot at the specified index
-	 * @param Index Index of the material to get the name for
-	 * @return 
+	 * Get the name of the material slot at the specified index.
+	 *
+	 * @param Index Index of the material slot.
+	 * @return The slot name, or None if the index is invalid.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	FName GetMaterialSlotName(int32 Index) const;
 	
 	/**
@@ -179,7 +181,7 @@ public:
 	 * @param MaterialSlotName The name of the material slot to check.
 	 * @return true if the material slot name is valid, false otherwise.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	bool IsMaterialSlotNameValid(FName MaterialSlotName) const;
 
 	/**
@@ -188,7 +190,7 @@ public:
 	 * @param SlotIndex The index of the material slot.
 	 * @return The material slot at the specified index.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	FRealtimeMeshMaterialSlot GetMaterialSlot(int32 SlotIndex) const;
 
 	/**
@@ -196,7 +198,7 @@ public:
 	 *
 	 * @return The number of material slots.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	int32 GetNumMaterials() const;
 
 	/**
@@ -204,7 +206,7 @@ public:
 	 *
 	 * @return An array of FName representing the names of all material slots.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	TArray<FName> GetMaterialSlotNames() const;
 
 	/**
@@ -212,7 +214,7 @@ public:
 	 *
 	 * @return An array of FRealtimeMeshMaterialSlot representing the material slots of the Realtime Mesh.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	TArray<FRealtimeMeshMaterialSlot> GetMaterialSlots() const;
 
 	/**
@@ -221,7 +223,7 @@ public:
 	 * @param SlotIndex The index of the material slot.
 	 * @return The material at the specified slot index. Returns nullptr if the slot index is invalid.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "Components|RealtimeMesh")
+	UFUNCTION(BlueprintCallable, Category = "RealtimeMesh|Mesh")
 	UMaterialInterface* GetMaterial(int32 SlotIndex) const;
 
 public:
@@ -237,9 +239,6 @@ protected:
 	virtual void HandleRenderProxyRequiresUpdate();
 
 protected: // Collision
-
-	/*void InitiateCollisionUpdate(const TSharedRef<TPromise<ERealtimeMeshCollisionUpdateResult>>& Promise,
-		const TSharedRef<FRealtimeMeshCollisionInfo>& NewCollisionInfo, bool bForceSyncUpdate);*/
 
 	ERealtimeMeshCollisionUpdateResult ApplyCollisionUpdate(FRealtimeMeshCollisionInfo&& InCollisionData, int32 NewCollisionKey);
 	

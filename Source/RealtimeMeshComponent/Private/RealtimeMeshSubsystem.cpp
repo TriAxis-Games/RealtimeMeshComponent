@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
+// Copyright (c) 2015-2026 TriAxis Games, L.L.C. All Rights Reserved.
 
 #include "RealtimeMeshSubsystem.h"
 #include "RealtimeMeshActor.h"
@@ -23,17 +23,8 @@ bool URealtimeMeshSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 		return false;
 	}
 
-	// Only create the subsystem (and its per-world scene view extension) for worlds that can
-	// actually run mesh generation. Inactive/None (and other non-rendered) worlds never generate
-	// meshes, so spinning up a subsystem + scene view extension for each of them is pure waste
-	// (API-L10). The idiomatic hook would be DoesSupportWorldType, but that requires a new header
-	// declaration; restricting here in the already-overridden ShouldCreateSubsystem achieves the
-	// same result cpp-side.
-	//
-	// EditorPreview IS included intentionally: ARealtimeMeshActor-derived Blueprints must rebuild
-	// their generated meshes (and compute providers must dispatch) in the Blueprint-editor preview
-	// viewport. Excluding it regressed BP authoring, so it is explicitly allowed here while
-	// Inactive/None remain excluded.
+	// Skip worlds that never generate meshes (Inactive, None, etc.). EditorPreview is needed so
+	// Blueprint-editor previews rebuild generated meshes and dispatch compute providers.
 	if (const UWorld* World = Cast<UWorld>(Outer))
 	{
 		switch (World->WorldType)
@@ -67,13 +58,18 @@ void URealtimeMeshSubsystem::Deinitialize()
 
 bool URealtimeMeshSubsystem::IsTickable() const
 {
-	// Only tick when at least one actor actually has a pending deferred rebuild. Registered actors
-	// that can't rebuild (non-deferred, or already up to date) impose no per-frame cost.
 	return PendingRebuildActors.Num() > 0;
 }
 
 bool URealtimeMeshSubsystem::IsTickableInEditor() const
 {
+	return true;
+}
+
+bool URealtimeMeshSubsystem::IsTickableWhenPaused() const
+{
+	// An actor spawned or edited while the game is paused still gets its mesh. The editor ticks it in
+	// paused worlds anyway (IsTickableInEditor); a game without the editor only does with this.
 	return true;
 }
 
@@ -86,10 +82,8 @@ void URealtimeMeshSubsystem::Tick(float DeltaTime)
 		return;
 	}
 
-	// Snapshot only the (small) pending set before iterating: ExecuteRebuildGeneratedMeshIfPending()
-	// fires user OnGenerateMesh callbacks which can spawn/destroy ARealtimeMeshActors and re-enter
-	// MarkActorRebuildPending, mutating PendingRebuildActors mid-iteration. Iterating a local copy
-	// keeps those mutations safe; newly-marked actors are picked up on the next tick.
+	// Iterate a copy: user OnGenerateMesh callbacks can spawn/destroy actors and re-enter
+	// MarkActorRebuildPending. Newly marked actors are picked up next tick.
 	TArray<TWeakObjectPtr<ARealtimeMeshActor>> ActorsToRebuild = PendingRebuildActors.Array();
 
 	for (const TWeakObjectPtr<ARealtimeMeshActor>& WeakActor : ActorsToRebuild)
@@ -97,7 +91,6 @@ void URealtimeMeshSubsystem::Tick(float DeltaTime)
 		ARealtimeMeshActor* Actor = WeakActor.Get();
 		if (!Actor)
 		{
-			// Prune stale weak pointers.
 			PendingRebuildActors.Remove(WeakActor);
 			continue;
 		}
@@ -107,10 +100,8 @@ void URealtimeMeshSubsystem::Tick(float DeltaTime)
 			Actor->ExecuteRebuildGeneratedMeshIfPending();
 		}
 
-		// Re-resolve after the (potentially re-entrant) rebuild callback, which may have destroyed
-		// this actor. Drop it from the pending set once it no longer wants a rebuild (it rebuilt, is
-		// no longer deferred, went away, or its component was cleared). Deferred-but-frozen or
-		// not-yet-ready actors stay queued so they retry on a later tick, matching prior behavior.
+		// Re-resolve (the callback may have destroyed the actor). Actors that still want a rebuild
+		// (frozen or not ready yet) stay queued and retry next tick.
 		Actor = WeakActor.Get();
 		if (!Actor || !Actor->WantsGeneratedMeshRebuild())
 		{
@@ -128,8 +119,7 @@ bool URealtimeMeshSubsystem::RegisterGeneratedMeshActor(ARealtimeMeshActor* Acto
 {
 	if (GetWorld() && bInitialized)
 	{
-		// If the actor already has a pending rebuild queued (e.g. its OnConstruction ran before it
-		// managed to register), make sure it lands on the pending list now that it is registered.
+		// Pick up a rebuild requested before registration (e.g. from OnConstruction).
 		if (Actor && Actor->WantsGeneratedMeshRebuild())
 		{
 			PendingRebuildActors.Add(Actor);
@@ -149,7 +139,8 @@ void URealtimeMeshSubsystem::UnregisterGeneratedMeshActor(ARealtimeMeshActor* Ac
 
 void URealtimeMeshSubsystem::MarkActorRebuildPending(ARealtimeMeshActor* Actor)
 {
-	if (Actor && GetWorld() && bInitialized)
+	// Frozen actors wait outside the queue, so the tick doesn't walk them; SetFrozen brings them back.
+	if (Actor && Actor->WantsGeneratedMeshRebuild() && GetWorld() && bInitialized)
 	{
 		PendingRebuildActors.Add(Actor);
 	}
@@ -162,20 +153,13 @@ URealtimeMeshSubsystem* URealtimeMeshSubsystem::GetInstance(UWorld* World)
 
 void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::OnPreSendAllEndOfFrameUpdates(UWorld* World)
 {
-	// OnWorldPostActorTick fires once per ticking world. Only process meshes that belong to the
-	// world currently ticking, otherwise a PIE mesh could be updated during the editor world's tick
-	// (and vice versa). Meshes are bucketed by their (mark-time cached) owning world, so this only
-	// swaps out the ticking world's bucket under the lock instead of rescanning and re-resolving the
-	// world of every mesh in every world on every tick. The null/invalid-world bucket holds
-	// world-agnostic meshes (standalone assets) and meshes whose world has been destroyed; those are
-	// processed on whichever world ticks next.
+	// Fires once per ticking world. Only process this world's meshes (so PIE meshes don't update during
+	// the editor world's tick, and vice versa), plus the invalid-world bucket.
 	TArray<FRealtimeMeshWeakPtr> MeshesForThisWorld;
 	{
 		FScopeLock Lock(&SyncRoot);
 
-		// Bucket meshes that were marked from worker threads (world resolution needs the game
-		// thread — see MarkComponentForUpdate). This costs one outer-chain walk per fresh
-		// worker-side mark, not one per registered mesh per ticking world.
+		// Bucket meshes marked from worker threads (resolving the world needs the game thread).
 		for (const FRealtimeMeshWeakPtr& MeshWeak : UnresolvedMeshes)
 		{
 			TWeakObjectPtr<UWorld> OwningWorld;
@@ -196,8 +180,7 @@ void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::OnPreSendAllEndOfFrameU
 			MeshesForThisWorld.Append(ThisWorldBucket.Array());
 		}
 
-		// Also drain world-agnostic meshes and any buckets whose owning world has been destroyed
-		// (both present as an invalid world key), so they are never stranded.
+		// Drain the invalid-world bucket (standalone assets, destroyed worlds) so nothing is stranded.
 		for (auto It = MeshesToUpdateByWorld.CreateIterator(); It; ++It)
 		{
 			if (!It->Key.IsValid())
@@ -221,29 +204,21 @@ RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::~FRealtimeMeshEndOfFrameUpda
 {
 	if (EndOfFrameUpdateHandle.IsValid())
 	{
-		FWorldDelegates::OnWorldPostActorTick.Remove(EndOfFrameUpdateHandle);
+		FWorldDelegates::OnWorldTickEnd.Remove(EndOfFrameUpdateHandle);
 		EndOfFrameUpdateHandle.Reset();
 	}
 }
 
 void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::MarkComponentForUpdate(const RealtimeMesh::FRealtimeMeshWeakPtr& InMesh)
 {
-	// If the TLazySingleton has already been torn down (OnEnginePreExit fired during final
-	// shutdown), a component GC-purged afterwards can still reach here via the shutdown-safe
-	// fallback returned by Get(). No more ticks will run, so safely no-op instead of touching
-	// engine delegates or the mesh set. TryGet() returns nullptr only post-teardown; during
-	// normal runtime it returns the live singleton and behavior is unchanged.
+	// After shutdown teardown, late GC-purged callers reach here via Get()'s fallback; no-op.
 	if (TLazySingleton<FRealtimeMeshEndOfFrameUpdateManager>::TryGet() == nullptr)
 	{
 		return;
 	}
 
-	// Resolve and cache the owning world now, so OnPreSendAllEndOfFrameUpdates doesn't have to walk
-	// each mesh's outer chain under the lock. Resolving means pinning a weak UObject pointer and
-	// walking its outer chain, which is only safe against GC on the game thread — marks arriving
-	// from worker-thread commits park in UnresolvedMeshes and are resolved by the next game-thread
-	// tick instead. A mesh with no owning world (standalone asset) buckets under a null world key
-	// and is processed on whichever world ticks next.
+	// Resolve the owning world now; that's only GC-safe on the game thread, so worker-thread marks
+	// go to UnresolvedMeshes and are bucketed on the next tick.
 	const bool bCanResolveWorld = IsInGameThread();
 	TWeakObjectPtr<UWorld> OwningWorld;
 	if (bCanResolveWorld)
@@ -261,12 +236,12 @@ void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::MarkComponentForUpdate(
 	if (!EndOfFrameUpdateHandle.IsValid())
 	{
 
-		// Uses OnWorldPostActorTick rather than OnWorldPreSendAllEndOfFrameUpdates: on
-		// dedicated servers the latter only fired roughly every ~60 seconds.
-		EndOfFrameUpdateHandle = FWorldDelegates::OnWorldPostActorTick.AddLambda([this](UWorld* World, ELevelTick TickType, float DeltaSeconds) { OnPreSendAllEndOfFrameUpdates(World); });
+		// Not OnWorldPreSendAllEndOfFrameUpdates: on dedicated servers that only fires about every 60 seconds.
+		// Not OnWorldPostActorTick: UWorld::Tick skips it while actors don't tick (a paused world), which would
+		// hold pending collision updates and their futures until unpause.
+		EndOfFrameUpdateHandle = FWorldDelegates::OnWorldTickEnd.AddLambda([this](UWorld* World, ELevelTick TickType, float DeltaSeconds) { OnPreSendAllEndOfFrameUpdates(World); });
 
-		// The manager is a TLazySingleton that is never otherwise torn down, so its OnWorldPostActorTick
-		// delegate would dangle at shutdown. Tear it down on engine exit (destructor removes the handle).
+		// Tear the singleton down on engine exit so its tick delegate doesn't dangle.
 		FCoreDelegates::OnEnginePreExit.AddStatic([]() { TLazySingleton<FRealtimeMeshEndOfFrameUpdateManager>::TearDown(); });
 	}
 
@@ -282,15 +257,13 @@ void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::MarkComponentForUpdate(
 
 void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::ClearComponentForUpdate(const RealtimeMesh::FRealtimeMeshWeakPtr& InMesh)
 {
-	// See MarkComponentForUpdate: no-op if the singleton was already torn down at shutdown so a
-	// late GC-purge caller (reaching us via Get()'s fallback) never crashes.
+	// No-op after shutdown teardown (see MarkComponentForUpdate).
 	if (TLazySingleton<FRealtimeMeshEndOfFrameUpdateManager>::TryGet() == nullptr)
 	{
 		return;
 	}
 
-	// The mesh's owning world may have changed (or already been resolved differently) since it was
-	// marked, so remove it from whichever bucket holds it and drop any bucket left empty.
+	// The owning world may have changed since marking, so check every bucket.
 	FScopeLock Lock(&SyncRoot);
 	UnresolvedMeshes.Remove(InMesh);
 	for (auto It = MeshesToUpdateByWorld.CreateIterator(); It; ++It)
@@ -304,11 +277,8 @@ void RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::ClearComponentForUpdate
 
 RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager& RealtimeMesh::FRealtimeMeshEndOfFrameUpdateManager::Get()
 {
-	// Use TryGet() rather than TLazySingleton::Get(): after OnEnginePreExit tears the singleton
-	// down, a late caller during final GC purge would otherwise hit the FATAL check(Ptr) inside
-	// TLazySingleton::Get(). When the singleton is gone we hand back a shutdown-only fallback whose
-	// Mark/Clear entries no-op (guarded by the same TryGet check), so late callers never crash.
-	// During normal runtime TryGet() returns the live singleton and behavior is identical.
+	// After teardown, TLazySingleton::Get() would hit a fatal check, so late callers during final GC
+	// get a fallback whose Mark/Clear no-op.
 	if (FRealtimeMeshEndOfFrameUpdateManager* Existing = TLazySingleton<FRealtimeMeshEndOfFrameUpdateManager>::TryGet())
 	{
 		return *Existing;

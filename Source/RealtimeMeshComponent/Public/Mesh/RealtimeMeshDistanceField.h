@@ -7,9 +7,6 @@
 #include "RealtimeMeshCore.h"
 #include "RealtimeMeshDistanceField.generated.h"
 
-/**
- * 
- */
 USTRUCT(BlueprintType)
 struct REALTIMEMESHCOMPONENT_API FRealtimeMeshDistanceField
 {

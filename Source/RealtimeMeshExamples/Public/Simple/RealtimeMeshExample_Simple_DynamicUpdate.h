@@ -7,10 +7,9 @@
 #include "RealtimeMeshExample_Simple_DynamicUpdate.generated.h"
 
 /**
- * An animated mesh: a grid whose vertices ripple with a sine wave each frame.
- * Builds the section group on first update and re-pushes a fresh StreamSet via
- * UpdateSectionGroup every tick. The simplest "mesh that changes over time"
- * pattern; see the Procedural/Dynamic examples for cheaper partial-update paths.
+ * A grid that ripples with a sine wave, rebuilt and re-sent as a fresh StreamSet
+ * every tick. The simplest animated-mesh pattern; see FastUpdate and the
+ * Procedural examples for cheaper partial updates.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_DynamicUpdate : public ARealtimeMeshExampleActor

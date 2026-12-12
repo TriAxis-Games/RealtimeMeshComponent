@@ -25,14 +25,13 @@ namespace RealtimeMesh
 	struct IRealtimeMeshNaniteMeshResourcesImplementation;
 
 
-	class REALTIMEMESHCOMPONENT_API FRealtimeMesh : public TSharedFromThis<FRealtimeMesh>//, public FGCObject
+	class REALTIMEMESHCOMPONENT_API FRealtimeMesh : public TSharedFromThis<FRealtimeMesh>
 	{
 	protected:
 		const FRealtimeMeshContextRef Context;
 
-		// Latest-published render-thread proxy version. Replaced wholesale on
-		// every Commit; older versions stay alive while scene proxies pin them.
-		// Guarded by RenderProxyLock for cross-thread (GT/RT) access.
+		// Latest published proxy version, replaced on every Commit; older versions live while
+		// scene proxies pin them. Guarded by RenderProxyLock.
 		mutable FRealtimeMeshProxyPtr RenderProxy;
 		mutable FCriticalSection RenderProxyLock;
 
@@ -42,7 +41,6 @@ namespace RealtimeMesh
 
 
 
-		/* Counter for generating version identifier for collision updates */
 		FThreadSafeCounter CollisionUpdateVersionCounter;
 	public:
 		FRealtimeMesh(const FRealtimeMeshContextRef& InContext);
@@ -65,12 +63,11 @@ namespace RealtimeMesh
 		template<typename LODType, typename FuncType>
 		void ProcessLODsAs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
-			// The LockContext parameter's contract is that the guard is already held, so this
-			// only asserts it (debug builds) rather than re-acquiring the recursive lock.
+			// LockContext means the guard is already held; this only asserts it in debug builds.
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context);
-			for (TSharedPtr<const FRealtimeMeshLOD> LOD : LODs)
+			for (const auto& LOD : LODs)
 			{
-				::Invoke(ProcessFunc, *StaticCastSharedPtr<const LODType>(LOD));
+				::Invoke(ProcessFunc, static_cast<const LODType&>(*LOD));
 			}
 		}
 
@@ -78,21 +75,21 @@ namespace RealtimeMesh
 		void ProcessLODs(const FRealtimeMeshLockContext& LockContext, FuncType ProcessFunc) const
 		{
 			FRealtimeMeshScopeGuardReadCheck LockCheck(Context);
-			for (TSharedPtr<const FRealtimeMeshLOD> LOD : LODs)
+			for (const auto& LOD : LODs)
 			{
-				::Invoke(ProcessFunc, *LOD);
+				::Invoke(ProcessFunc, static_cast<const FRealtimeMeshLOD&>(*LOD));
 			}
 		}
 
 
 
 		
-		FRealtimeMeshSectionGroupPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshBufferSetKey SectionGroupKey) const;
+		FRealtimeMeshBufferSetPtr GetBufferSet(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshBufferSetKey BufferSetKey) const;
 		
-		template <typename SectionGroupType>
-		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+		template <typename BufferSetType>
+		TSharedPtr<BufferSetType> GetBufferSetAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& BufferSetKey) const
 		{
-			return StaticCastSharedPtr<SectionGroupType>(GetSectionGroup(LockContext, SectionGroupKey));
+			return StaticCastSharedPtr<BufferSetType>(GetBufferSet(LockContext, BufferSetKey));
 		}
 		FRealtimeMeshSectionPtr GetSection(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshSectionKey SectionKey) const;
 		template <typename SectionType>
@@ -106,11 +103,10 @@ namespace RealtimeMesh
 		void RemoveTrailingLOD(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshLODKey* OutNewLastLODKey = nullptr);
 
 
-		// Type-tier factories. Leaves override to return their concrete types.
-		// Callers reach these via the mesh weak-pin in Context (cold path —
-		// only invoked when a new Section/SectionGroup/LOD is added).
+		// Leaves override these to create their concrete types. CreateBufferSet's default calls the deprecated
+		// CreateSectionGroup, so a subclass that still overrides that keeps working.
 		virtual FRealtimeMeshSectionRef     CreateSection(const FRealtimeMeshSectionKey& InKey) const;
-		virtual FRealtimeMeshSectionGroupRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const;
+		[[nodiscard]] virtual FRealtimeMeshBufferSetRef CreateBufferSet(const FRealtimeMeshBufferSetKey& InKey) const;
 		virtual FRealtimeMeshLODRef         CreateLOD(const FRealtimeMeshLODKey& InKey) const;
 		virtual FRealtimeMeshUpdateStateRef CreateUpdateState() const;
 
@@ -124,80 +120,29 @@ namespace RealtimeMesh
 		virtual void SetCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext, FRealtimeMeshCardRepresentation&& InCardRepresentation);		
 		virtual void ClearCardRepresentation(FRealtimeMeshUpdateContext& UpdateContext);
 
-		/**
-		 * Set up a material slot for the Realtime Mesh.
-		 *
-		 * @param MaterialSlot The slot index for the material.
-		 * @param SlotName The name of the material slot.
-		 * @param InMaterial The material to be assigned to the slot.
-		 */
 		void SetupMaterialSlot(FRealtimeMeshUpdateContext& UpdateContext, int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial = nullptr);
 
-		/**
-		 * Get the index of a material slot by its name.
-		 *
-		 * @param MaterialSlotName The name of the material slot.
-		 * @return The index of the material slot. Returns INDEX_NONE if the material slot does not exist.
-		 */
+		/** INDEX_NONE if the slot doesn't exist. */
 		int32 GetMaterialIndex(const FRealtimeMeshLockContext& LockContext, FName MaterialSlotName) const;
 
-		/**
-		 * Get the name of the material slot at the specified index
-		 * @param Index Index of the material to get the name for
-		 * @return 
-		 */
 		FName GetMaterialSlotName(const FRealtimeMeshLockContext& LockContext, int32 Index) const;
 		
-		/**
-		 * Check if the given material slot name is valid.
-		 *
-		 * @param MaterialSlotName The name of the material slot to check.
-		 * @return true if the material slot name is valid, false otherwise.
-		 */
 		bool IsMaterialSlotNameValid(const FRealtimeMeshLockContext& LockContext, FName MaterialSlotName) const;
 
-		/**
-		 * Gets the material slot at the specified index.
-		 *
-		 * @param SlotIndex The index of the material slot.
-		 * @return The material slot at the specified index.
-		 */
 		FRealtimeMeshMaterialSlot GetMaterialSlot(const FRealtimeMeshLockContext& LockContext, int32 SlotIndex) const;
 
-		/**
-		 * Get the number of material slots in the RealtimeMesh.
-		 *
-		 * @return The number of material slots.
-		 */
 		int32 GetNumMaterials(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * Get the names of all material slots in the Realtime Mesh.
-		 *
-		 * @return An array of FName representing the names of all material slots.
-		 */
 		TArray<FName> GetMaterialSlotNames(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * Get the material slots of the Realtime Mesh.
-		 *
-		 * @return An array of FRealtimeMeshMaterialSlot representing the material slots of the Realtime Mesh.
-		 */
 		TArray<FRealtimeMeshMaterialSlot> GetMaterialSlots(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * Get the material at the specified slot index.
-		 *
-		 * @param SlotIndex The index of the material slot.
-		 * @return The material at the specified slot index. Returns nullptr if the slot index is invalid.
-		 */
+		/** nullptr if the slot index is invalid. */
 		UMaterialInterface* GetMaterial(const FRealtimeMeshLockContext& LockContext, int32 SlotIndex) const;
 
 	
 		
-		// Named ResetInternal, not Reset, to avoid name-hiding against
-		// URealtimeMesh::Reset() (the UObject-layer no-arg UFUNCTION). Subclasses
-		// override this directly; the UObject-layer Reset is wired up separately.
+		// Not named Reset, to avoid name-hiding against URealtimeMesh::Reset().
 		virtual void ResetInternal(FRealtimeMeshUpdateContext& UpdateContext, bool bRemoveRenderProxy);
 
 		virtual bool Serialize(FArchive& Ar, URealtimeMesh* Owner);
@@ -206,28 +151,19 @@ namespace RealtimeMesh
 		FRealtimeMeshProxyPtr GetRenderProxy(bool bCreateIfNotExists = false) const;
 
 		/**
-		 * Render-thread: apply a batch of tasks to a draft cloned from the latest
-		 * published proxy, finalize it (UpdatedCachedState), and atomically swap
-		 * it in as the new latest. Old versions stay alive while scene proxies
-		 * pin them.
-		 *
-		 * Called by FRealtimeMeshProxyUpdateBuilder::Commit via
-		 * ENQUEUE_RENDER_COMMAND. Returns false if there is no published proxy to
-		 * clone from (i.e. proxy never bootstrapped) — caller should treat as
-		 * NoProxy.
+		 * Render thread. Applies tasks to a clone of the latest published proxy and atomically
+		 * publishes it. The mesh's scene proxies switch to the new version where they can; otherwise the
+		 * game thread is asked to recreate them. Returns false if the mesh has no render proxy (treat as NoProxy).
 		 */
 		bool ApplyAndPublish_RenderThread(
 			FRHICommandListBase& RHICmdList,
 			TArray<FRealtimeMeshProxyUpdateBuilder::TaskFunctionType>& InTasks);
 
 		/**
-		 * Render-thread fast path for batches consisting solely of in-place stream updates
-		 * (see FRealtimeMeshInPlaceStreamUpdate). If every target buffer set's proxy node is
-		 * uniquely owned, the GPU buffer contents are overwritten in place on the CURRENT
-		 * published version — no clone, no new version, no vertex-factory reinit. If any
-		 * target is shared with a live snapshot (or is no longer eligible, e.g. its element
-		 * count changed), it falls back to a normal clone + reallocating update + publish so
-		 * the result is still correct. Returns which of those happened.
+		 * Render thread. For batches of only in-place stream updates: if every target proxy node is
+		 * uniquely owned, overwrites GPU buffers on the current version (no clone or VF reinit).
+		 * Otherwise (shared with a live snapshot, or no longer eligible) falls back to a clone and
+		 * reallocating publish, as ApplyAndPublish_RenderThread does. Returns which path ran.
 		 */
 		ERealtimeMeshInPlaceApplyResult ApplyInPlace_RenderThread(
 			FRHICommandListBase& RHICmdList,
@@ -245,10 +181,26 @@ namespace RealtimeMesh
 		FRealtimeMeshProxyRef CreateRenderProxy(bool bForceRecreate = false) const;
 
 		TFuture<ERealtimeMeshCollisionUpdateResult> UpdateCollision(FRealtimeMeshCollisionInfo&& InCollisionData, int32 NewCollisionKey);
+		// Cooks every collision mesh and (unless complex-as-simple) convex hull that has no current cook.
+		static void CookCollision(FRealtimeMeshCollisionInfo& InCollisionData);
 
 		void MarkForEndOfFrameUpdate() const;
 		void MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext);
 
 		friend class URealtimeMesh;
+
+	public:
+		UE_DEPRECATED(5.8, "Use GetBufferSet.")
+		FRealtimeMeshBufferSetPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext, FRealtimeMeshBufferSetKey SectionGroupKey) const { return GetBufferSet(LockContext, SectionGroupKey); }
+
+		template <typename SectionGroupType>
+		UE_DEPRECATED(5.8, "Use GetBufferSetAs.")
+		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext, const FRealtimeMeshBufferSetKey& SectionGroupKey) const
+		{
+			return GetBufferSetAs<SectionGroupType>(LockContext, SectionGroupKey);
+		}
+
+		UE_DEPRECATED(5.8, "Override and call CreateBufferSet instead.")
+		virtual FRealtimeMeshBufferSetRef CreateSectionGroup(const FRealtimeMeshBufferSetKey& InKey) const;
 	};
 }

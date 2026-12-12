@@ -74,7 +74,7 @@ public:
 		return TEXT("[") + StreamName.ToString() + TEXT(", Type:") + TypeString + TEXT("]");
 	}
 
-	friend FArchive& operator<<(FArchive& Ar, FRealtimeMeshStreamKey& Key);
+	friend REALTIMEMESHCOMPONENT_API FArchive& operator<<(FArchive& Ar, FRealtimeMeshStreamKey& Key);
 };
 
 USTRUCT(BlueprintType, meta=(HasNativeMake="/Script/RealtimeMeshComponent.RealtimeMeshBlueprintFunctionLibrary:MakeStreamRange"))
@@ -82,10 +82,10 @@ struct FRealtimeMeshStreamRange
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="RealtimeMesh|Streams")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="RealtimeMesh|Stream")
 	FInt32Range Vertices;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="RealtimeMesh|Streams")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="RealtimeMesh|Stream")
 	FInt32Range Indices;
 
 	FRealtimeMeshStreamRange() { }
@@ -104,7 +104,7 @@ struct FRealtimeMeshStreamRange
 
 	int32 NumPrimitives(int32 VertexCountPerPrimitive) const
 	{
-		if (!Indices.HasLowerBound() || !Indices.HasUpperBound() || Indices.IsDegenerate())
+		if (!Indices.HasLowerBound() || !Indices.HasUpperBound() || Indices.IsDegenerate() || Indices.IsEmpty())
 		{
 			return 0;
 		}

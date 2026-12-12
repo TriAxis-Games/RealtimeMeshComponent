@@ -13,188 +13,107 @@ namespace RealtimeMesh
 	struct FRealtimeMeshUpdateContext;
 	
 	/**
-	 * @brief This is the base class for all section types. It contains the shared resources, and the key used to identify the section.
-	 * It also contains the bounds, and also the config and stream range for the section.
-	 * This class is meant to be subclassed for custom functionality, providing only the common functionality here.
+	 * Base class for all section types: key, config, stream range and bounds. Subclass for
+	 * custom behavior.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshSection : public TSharedFromThis<FRealtimeMeshSection>
 	{
 	protected:
-		// Reference to the shared resources
 		const FRealtimeMeshContextRef Context;
 
-		// Key used to identify this section
 		const FRealtimeMeshSectionKey Key;
 
 	private:
-		// Current config of this section
 		FRealtimeMeshSectionConfig Config;
 
-		// Current stream range of this section, used to render a portion of the parent SectionGroups buffers
+		// The portion of the parent buffer set's buffers this section renders.
 		FRealtimeMeshStreamRange StreamRange;
 
-		// Bounds for this section in local space
+		// Local-space bounds.
 		FRealtimeMeshBounds Bounds;
 
 	public:
 		FRealtimeMeshSection(const FRealtimeMeshContextRef& InContext, const FRealtimeMeshSectionKey& InKey);
 		virtual ~FRealtimeMeshSection() = default;
 
-		/**
-		 * @brief Gets the current parent SectionGroup
-		 * @param LockContext Context object for access to the RMC data
-		 * @return Parent SectionGroup to this section
-		 */
-		FRealtimeMeshSectionGroupPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext) const;
+		/** The buffer set this section draws from. */
+		FRealtimeMeshBufferSetPtr GetBufferSet(const FRealtimeMeshLockContext& LockContext) const;
 		
-		/**
-		 * @brief Gets the parent SectionGroup as the specified type
-		 * @tparam SectionGroupType Type of the section group
-		 * @param LockContext Context object for access to the RMC data
-		 * @return 
-		 */
-		template <typename SectionGroupType>
-		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext) const
+		template <typename BufferSetType>
+		TSharedPtr<BufferSetType> GetBufferSetAs(const FRealtimeMeshLockContext& LockContext) const
 		{
-			return StaticCastSharedPtr<SectionGroupType>(GetSectionGroup(LockContext));
+			return StaticCastSharedPtr<BufferSetType>(GetBufferSet(LockContext));
 		}
 
-		/**
-		 * @brief Gets the key used to identify this section
-		 * @param LockContext Context object for access to the RMC data
-		 */
 		const FRealtimeMeshSectionKey& GetKey(const FRealtimeMeshLockContext& LockContext) const { return Key; }
 
-		/**
-		 * @brief Gets the Config for this section
-		 * @param LockContext Context object for access to the RMC data
-		 */
 		FRealtimeMeshSectionConfig GetConfig(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * @brief Gets the StreamRange for this section, which controls the range of the parent buffers we render for this section
-		 * @param LockContext Context object for access to the RMC data
-		 */
+		/** The range of the parent buffers this section renders. */
 		FRealtimeMeshStreamRange GetStreamRange(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * @brief Gets the bounds for this section in local space
-		 * @param LockContext Context object for access to the RMC data
-		 */
+		/** Local-space bounds; unset if not yet computed. */
 		TOptional<FBoxSphereBounds3f> GetLocalBounds(const FRealtimeMeshLockContext& LockContext) const;
 
-		/**
-		 * @brief Is this section currently visible
-		 * @param LockContext Context object for access to the RMC data
-		 */
 		bool IsVisible(const FRealtimeMeshLockContext& LockContext) const { return GetConfig(LockContext).bIsVisible; }
 
-		/**
-		 * @brief Is this section currently casting shadows
-		 * @param LockContext Context object for access to the RMC data
-		 */
 		bool IsCastingShadow(const FRealtimeMeshLockContext& LockContext) const { return GetConfig(LockContext).bCastsShadow; }
 
-		/**
-		 * @brief Initializes this section, setting up the starting config/streamrange
-		 * @param UpdateContext Update context used for this operation
-		 * @param InConfig Initial config for this section
-		 * @param InRange Initial stream range to render for this section
-		 */
+		// Replaces the config and stream range and clears the bounds.
 		void Initialize(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionConfig& InConfig, const FRealtimeMeshStreamRange& InRange);
 
-		/**
-		 * @brief Resets the section to a default state
-		 * @param UpdateContext Update context used for this operation
-		 */
 		virtual void Reset(FRealtimeMeshUpdateContext& UpdateContext);
 
-		/**
-		 * @brief Sets a custom bounds for this section, overriding the calculated bounds and skipping calculation.
-		 * @param UpdateContext Update context used for this operation
-		 * @param InBounds The new bounds to use for this section in local space
-		 */
+		/** Local-space bounds that replace (and skip) the calculated bounds. */
 		void SetOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext, const FBoxSphereBounds3f& InBounds);
 
-		/**
-		 * @brief Does this section have custom bounds
-		 * @param LockContext Context object for access to the RMC data
-		 * @return Does this section have a custom bounds set 
-		 */
 		bool HasOverrideBounds(const FRealtimeMeshLockContext& LockContext) const { return Bounds.HasUserSetBounds(); }
 
-		/**
-		 * @brief Clears any overriding bounds
-		 */
 		void ClearOverrideBounds(FRealtimeMeshUpdateContext& UpdateContext);
 
-		/**
-		 * @brief Update the config for this section
-		 * @param UpdateContext Update context used for this operation
-		 * @param InConfig New section config
-		 */
 		void UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshSectionConfig& InConfig);
 
-		/**
-		 * @brief Edits the config for this section using the specified function
-		 * @param UpdateContext Update context used for this operation
-		 * @param EditFunc Function to call to edit the config
-		 */
+		/** Edits the config in place via EditFunc. */
 		void UpdateConfig(FRealtimeMeshUpdateContext& UpdateContext, TFunction<void(FRealtimeMeshSectionConfig&)> EditFunc);
 
-		/**
-		 * @brief Update the stream range for this section
-		 * @param UpdateContext Update context used for this operation
-		 * @param InRange New section stream range
-		 * @return True if the range changed, false if it already matched InRange (no work done)
-		 */
+		/** Returns false (and does nothing) if the range already matched InRange. */
 		virtual bool UpdateStreamRange(FRealtimeMeshUpdateContext& UpdateContext, const FRealtimeMeshStreamRange& InRange);
 
-		/**
-		 * @brief Update the visibility for the section
-		 * @param UpdateContext Update context used for this operation
-		 * @param bIsVisible New visibility for section
-		 */
 		void SetVisibility(FRealtimeMeshUpdateContext& UpdateContext, bool bIsVisible);
 
-		/**
-		 * @brief Update the shadow casting state for the section
-		 * @param UpdateContext Update context used for this operation
-		 * @param bCastShadow New shadow casting state for section
-		 */
 		void SetCastShadow(FRealtimeMeshUpdateContext& UpdateContext, bool bCastShadow);
 
-		/**
-		 * @brief Serializes this section to the running archive.
-		 * @param Ar Archive to serialize too.
-		 * @return 
-		 */
 		virtual bool Serialize(FArchive& Ar);
 
-		/**
-		 * @brief Initializes the proxy, adding all the necessary commands to initialize the state to the supplied CommandBatch
-		 * @param UpdateContext Update context used for this operation
-		 */
+		/** Queues the proxy commands that set up this section's full render state. */
 		void InitializeProxy(FRealtimeMeshUpdateContext& UpdateContext);
 
 
 		virtual void FinalizeUpdate(FRealtimeMeshUpdateContext& UpdateContext);
 
+		UE_DEPRECATED(5.8, "Unused: nothing reads it.")
 		bool ShouldRecreateProxyOnChange(const FRealtimeMeshLockContext& LockContext) const;
 	protected:
 		const FRealtimeMeshSectionKey& GetKey_AssumesLocked() const { return Key; }
-		// DUP-027: befriend the shared KeyFuncs specialization so it can read GetKey_AssumesLocked().
 		friend struct TRealtimeMeshRefKeyFuncs<FRealtimeMeshSection, FRealtimeMeshSectionKey>;
 		friend class FRealtimeMeshBufferSet;
 		
 		void MarkBoundsDirtyIfNotOverridden(FRealtimeMeshUpdateContext& UpdateContext);
 		void UpdateCalculatedBounds(FRealtimeMeshUpdateContext& UpdateContext, TOptional<FBoxSphereBounds3f>& CalculatedBounds);
+
+	public:
+		UE_DEPRECATED(5.8, "Use GetBufferSet.")
+		FRealtimeMeshBufferSetPtr GetSectionGroup(const FRealtimeMeshLockContext& LockContext) const { return GetBufferSet(LockContext); }
+
+		template <typename SectionGroupType>
+		UE_DEPRECATED(5.8, "Use GetBufferSetAs.")
+		TSharedPtr<SectionGroupType> GetSectionGroupAs(const FRealtimeMeshLockContext& LockContext) const
+		{
+			return GetBufferSetAs<SectionGroupType>(LockContext);
+		}
 	};
 
 
-	/**
-	 * @brief Custom KeyFuncs used to index the section set by the section key.
-	 */
-	// DUP-027: converged onto the shared TRealtimeMeshRefKeyFuncs template (Data/RealtimeMeshShared.h).
+	/** Lets a set of section refs be looked up by section key. */
 	using FRealtimeMeshSectionRefKeyFuncs = TRealtimeMeshRefKeyFuncs<FRealtimeMeshSection, FRealtimeMeshSectionKey>;
 }

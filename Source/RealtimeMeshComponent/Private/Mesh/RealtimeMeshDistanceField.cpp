@@ -2,6 +2,7 @@
 
 
 #include "Mesh/RealtimeMeshDistanceField.h"
+#include "RealtimeMeshSerializationGuards.h"
 
 
 FRealtimeMeshDistanceField::FRealtimeMeshDistanceField()
@@ -89,7 +90,7 @@ void FRealtimeMeshDistanceField::Serialize(FArchive& Ar, UObject* Owner)
 
 	
 
-	Ar << AlwaysLoadedMip;
+	RealtimeMesh::SerializationGuards::SerializeArrayChecked(Ar, AlwaysLoadedMip, 1);
 	StreamableMips.Serialize(Ar, Owner, 0);
 }
 

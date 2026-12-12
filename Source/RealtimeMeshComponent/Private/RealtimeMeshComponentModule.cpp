@@ -5,15 +5,14 @@
 #include "Interfaces/IPluginManager.h"
 #include "ShaderCore.h"
 #include "RealtimeMeshCore.h"
+#include "RenderProxy/RealtimeMeshVersionAdoption.h"
 
 
-// Register the custom version with core
 FCustomVersionRegistration GRegisterRealtimeMeshCustomVersion(RealtimeMesh::FRealtimeMeshVersion::GUID, RealtimeMesh::FRealtimeMeshVersion::LatestVersion, TEXT("RealtimeMesh"));
 
 
 class FRealtimeMeshComponentPlugin : public IRealtimeMeshComponentPlugin
 {
-	/** IModuleInterface implementation */
 	virtual void StartupModule() override;
 	virtual void ShutdownModule() override;
 };
@@ -32,6 +31,7 @@ void FRealtimeMeshComponentPlugin::StartupModule()
 
 void FRealtimeMeshComponentPlugin::ShutdownModule()
 {
+	RealtimeMesh::SceneProxyRegistry::Shutdown();
 }
 
 DEFINE_LOG_CATEGORY(LogRealtimeMesh);

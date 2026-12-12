@@ -12,20 +12,34 @@
 #include "Templates/Function.h"
 #include "Misc/LazySingleton.h"
 #include "PhysicsEngine/BodySetup.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "Logging/MessageLog.h"
 #include "Engine/World.h"
+#include "RealtimeMeshComponentModule.h"
 
 #define LOCTEXT_NAMESPACE "RealtimeMesh"
 
-DECLARE_DWORD_COUNTER_STAT(TEXT("RealtimeMeshDelayedActions - Updated Actors"), STAT_RealtimeMeshDelayedActions_UpdatedActors, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Tick"), STAT_RealtimeMeshDelayedActions_Tick, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Initialize"), STAT_RealtimeMesh_Initialize, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Get Physics TriMesh"), STAT_RealtimeMesh_GetPhysicsTriMesh, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Has Physics TriMesh"), STAT_RealtimeMesh_HasPhysicsTriMesh, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Update Collision"), STAT_RealtimeMesh_UpdateCollision, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Finish Collision Async Cook"), STAT_RealtimeMesh_FinishCollisionAsyncCook, STATGROUP_RealtimeMesh);
-DECLARE_CYCLE_STAT(TEXT("RealtimeMeshDelayedActions - Finalize Collision Cooked Data"), STAT_RealtimeMesh_FinalizeCollisionCookedData, STATGROUP_RealtimeMesh);
+namespace
+{
+	// Only Modify() saved meshes in editor worlds, so meshes updated every frame (or in PIE/game)
+	// don't dirty the package and snapshot a transaction on every change.
+	void ModifyForRenderDataChange(URealtimeMesh* Mesh)
+	{
+		bool bShouldModify = Mesh->HasAnyFlags(RF_Transactional) && Mesh->GetPackage() != GetTransientPackage();
+		if (bShouldModify)
+		{
+			if (const UWorld* World = Mesh->GetWorld())
+			{
+				bShouldModify = World->WorldType == EWorldType::Editor || World->WorldType == EWorldType::EditorPreview;
+			}
+		}
 
+		if (bShouldModify)
+		{
+			Mesh->Modify();
+		}
+	}
+}
 
 //////////////////////////////////////////////////////////////////////////
 //	URealtimeMesh
@@ -49,11 +63,23 @@ void URealtimeMesh::DispatchToGameThread(TUniqueFunction<void(URealtimeMesh*)>&&
 		TWeakObjectPtr<URealtimeMesh> WeakThis(this);
 		AsyncTask(ENamedThreads::GameThread, [WeakThis, Func = MoveTemp(Func)]() mutable
 		{
-		if (const auto Mesh = WeakThis.Get())
-		{
-		Func(Mesh);
-		}
+			if (const auto Mesh = WeakThis.Get())
+			{
+				Func(Mesh);
+			}
 		});
+	}
+}
+
+void URealtimeMesh::RebuildSlotNameLookup()
+{
+	SlotNameLookup.Empty(MaterialSlots.Num());
+	for (int32 Index = 0; Index < MaterialSlots.Num(); ++Index)
+	{
+		if (MaterialSlots[Index].SlotName != NAME_None)
+		{
+			SlotNameLookup.Add(MaterialSlots[Index].SlotName, Index);
+		}
 	}
 }
 
@@ -88,12 +114,18 @@ void URealtimeMesh::Initialize(const TSharedRef<RealtimeMesh::FRealtimeMeshConte
 	if (Context)
 	{
 		Context->OnRenderProxyRequiresUpdate().RemoveAll(this);
+		Context->OnRenderProxyAdopted().RemoveAll(this);
 		Context->OnBoundsChanged().RemoveAll(this);
 	}
 
 	Context = InContext;
 
 	Context->OnRenderProxyRequiresUpdate().AddUObject(this, &URealtimeMesh::HandleRenderProxyRequiresUpdate);
+	Context->OnRenderProxyAdopted().AddWeakLambda(this, [this]()
+	{
+		ModifyForRenderDataChange(this);
+		BroadcastRenderDataChangedEvent(false);
+	});
 	Context->OnBoundsChanged().AddUObject(this, &URealtimeMesh::HandleBoundsUpdated);
 
 	MeshRef = InMesh;
@@ -102,11 +134,16 @@ void URealtimeMesh::Initialize(const TSharedRef<RealtimeMesh::FRealtimeMeshConte
 
 bool URealtimeMesh::CalcTexCoordAtLocation(const FVector& BodySpaceLocation, int32 ElementIndex, int32 FaceIndex, int32 UVChannel, FVector2D& UV) const
 {
+	return CalcTexCoordAtLocationOnTriangleMesh(BodySpaceLocation, ElementIndex - CollisionTriangleMeshShapeOffset, FaceIndex, UVChannel, UV);
+}
+
+bool URealtimeMesh::CalcTexCoordAtLocationOnTriangleMesh(const FVector& BodySpaceLocation, int32 TriangleMeshIndex, int32 FaceIndex, int32 UVChannel, FVector2D& UV) const
+{
 	bool bSuccess = false;
 
-	if (UVData.IsValidIndex(ElementIndex))
+	if (UVData.IsValidIndex(TriangleMeshIndex))
 	{
-		const auto& UVInfo = UVData[ElementIndex];
+		const auto& UVInfo = UVData[TriangleMeshIndex];
 		
 		if (UVInfo.TexCoords.IsValidIndex(UVChannel) && UVInfo.Triangles.IsValidIndex(FaceIndex))
 		{
@@ -137,12 +174,11 @@ void URealtimeMesh::Reset()
 {
 	if (MeshRef.IsValid())
 	{
-		RealtimeMesh::FRealtimeMeshUpdateContext UpdateContext(GetMesh());
-		GetMesh()->ResetInternal(UpdateContext, false);
-	
-		BroadcastBoundsChangedEvent();
-		//BroadcastRenderDataChangedEvent(true);
-		BroadcastCollisionBodyUpdatedEvent(nullptr);
+		{
+			// Committing the reset broadcasts OnBoundsChanged when the bounds actually change.
+			RealtimeMesh::FRealtimeMeshUpdateContext UpdateContext(GetMesh());
+			GetMesh()->ResetInternal(UpdateContext, false);
+		}
 	}
 	
 	MaterialSlots.Empty();
@@ -154,6 +190,13 @@ void URealtimeMesh::Reset()
 	}
 	BodySetup = nullptr;
 	UVData.Empty();
+	CollisionTriangleMeshShapeOffset = 0;
+
+	// After the body is gone: on the game thread components handle this at once and rebuild their physics from it.
+	if (MeshRef.IsValid())
+	{
+		BroadcastCollisionBodyUpdatedEvent(nullptr);
+	}
 }
 
 FBoxSphereBounds URealtimeMesh::GetLocalBounds() const
@@ -194,21 +237,20 @@ void URealtimeMesh::RemoveTrailingLOD()
 
 void URealtimeMesh::SetupMaterialSlot(int32 MaterialSlot, FName SlotName, UMaterialInterface* InMaterial)
 {
+	if (MaterialSlot < 0)
+	{
+		UE_LOG(LogRealtimeMesh, Error, TEXT("SetupMaterialSlot on %s: slot index %d is negative; ignored."), *GetPathName(), MaterialSlot);
+		return;
+	}
+
 	{
 		RealtimeMesh::FRealtimeMeshScopeGuardWrite ScopeGuard(Context->GetGuard());
 
-		// Does this slot already exist?
-		if (SlotNameLookup.Contains(SlotName))
+		// NAME_None is an unnamed slot: it never goes in the name lookup. A name moves to this slot, leaving the slot
+		// that had it unnamed.
+		if (const int32* SlotWithName = SlotName != NAME_None ? SlotNameLookup.Find(SlotName) : nullptr; SlotWithName && *SlotWithName != MaterialSlot)
 		{
-			// If the indices match then just go with it
-			if (SlotNameLookup[SlotName] == MaterialSlot)
-			{
-				MaterialSlots[SlotNameLookup[SlotName]].Material = InMaterial;
-			}
-			else
-			{
-				MaterialSlots[SlotNameLookup[SlotName]].SlotName = NAME_None;
-			}
+			MaterialSlots[*SlotWithName].SlotName = NAME_None;
 		}
 
 		if (!MaterialSlots.IsValidIndex(MaterialSlot))
@@ -222,7 +264,10 @@ void URealtimeMesh::SetupMaterialSlot(int32 MaterialSlot, FName SlotName, UMater
 			SlotNameLookup.Remove(MaterialSlots[MaterialSlot].SlotName);
 		}
 		MaterialSlots[MaterialSlot] = FRealtimeMeshMaterialSlot(SlotName, InMaterial);
-		SlotNameLookup.Add(SlotName, MaterialSlot);
+		if (SlotName != NAME_None)
+		{
+			SlotNameLookup.Add(SlotName, MaterialSlot);
+		}
 	}
 
 	// Broadcast outside the write guard so user handlers don't run under the mesh lock.
@@ -259,7 +304,6 @@ void URealtimeMesh::SetNumMaterialSlots(int32 NewNumSlots)
 			}
 		}
 
-		// Trims trailing slots when shrinking; grows with empty/None slots when growing.
 		MaterialSlots.SetNum(NewNumSlots);
 	}
 
@@ -348,6 +392,7 @@ void URealtimeMesh::BeginDestroy()
 	if (Context)
 	{
 		Context->OnRenderProxyRequiresUpdate().RemoveAll(this);
+		Context->OnRenderProxyAdopted().RemoveAll(this);
 		Context->OnBoundsChanged().RemoveAll(this);
 	}
 
@@ -360,12 +405,16 @@ void URealtimeMesh::Serialize(FArchive& Ar)
 {
 	Super::Serialize(Ar);
 
+	if (Ar.IsLoading())
+	{
+		RebuildSlotNameLookup();
+	}
+
 	if (!IsTemplate())
 	{
 		Ar.UsingCustomVersion(RealtimeMesh::FRealtimeMeshVersion::GUID);
 
-		// Subclasses (URealtimeMeshManaged in particular) may want to gate this
-		// on a "serialize my data?" flag; the base path always serializes.
+		// URealtimeMeshManaged overrides this to make mesh data optional.
 		GetMesh()->Serialize(Ar, this);
 	}
 }
@@ -385,19 +434,28 @@ ERealtimeMeshCollisionUpdateResult URealtimeMesh::ApplyCollisionUpdate(FRealtime
 		if (NewBodySetup->CollisionTraceFlag != CTF_UseComplexAsSimple)
 		{
 			URealtimeMeshCollisionTools::CopySimpleGeometryToBodySetup(InCollisionData.SimpleGeometry, NewBodySetup);
+			NewBodySetup->AggGeom.ConvexElems.RemoveAll([this](const FKConvexElem& Convex)
+			{
+				if (!Convex.GetChaosConvexMesh().IsValid())
+				{
+					UE_LOG(LogRealtimeMesh, Warning, TEXT("%s: dropping convex hull '%s', it has no cooked collision."), *GetName(), *Convex.GetName().ToString());
+					return true;
+				}
+				return false;
+			});
+#if TRACK_CHAOS_GEOMETRY
 			for (auto& Convex : NewBodySetup->AggGeom.ConvexElems)
 			{
-				Convex.GetChaosConvexMesh()->SetDoCollide(false);				
-#if TRACK_CHAOS_GEOMETRY
 				Convex.GetChaosConvexMesh()->Track(Chaos::MakeSerializable(Convex.GetChaosConvexMesh()), "Realtime Mesh");
-#endif
 			}
+#endif
 		}
 
 		TArray<FRealtimeMeshCollisionMeshCookedUVData> NewUVData;
 		if (NewBodySetup->CollisionTraceFlag != CTF_UseSimpleAsComplex)
 		{
 			URealtimeMeshCollisionTools::CopyComplexGeometryToBodySetup(InCollisionData.ComplexGeometry, NewBodySetup, NewUVData);
+			// Matches UBodySetup, which clears DoCollide on triangle meshes only.
 			for (auto& Mesh : NewBodySetup->TriMeshGeometries)
 			{
 				Mesh->SetDoCollide(false);
@@ -407,11 +465,42 @@ ERealtimeMeshCollisionUpdateResult URealtimeMesh::ApplyCollisionUpdate(FRealtime
 			}
 		}
 
+		// Bodies get the simple shapes first, then the triangle meshes, except that complex as simple makes no simple
+		// shapes and simple as complex no triangle meshes when the other kind exists (CreateGeometry in
+		// ChaosInterfaceUtils.cpp, 5.5-5.8).
+		{
+			const ECollisionTraceFlag BodyTraceFlag = NewBodySetup->CollisionTraceFlag;
+			const ECollisionTraceFlag DefaultTraceFlag = UPhysicsSettings::Get()->DefaultShapeComplexity;
+			const ECollisionTraceFlag TraceFlag = BodyTraceFlag == CTF_UseDefault ? DefaultTraceFlag : BodyTraceFlag;
+			const FKAggregateGeom& Agg = NewBodySetup->AggGeom;
+			const int32 NumSimple = Agg.SphereElems.Num() + Agg.BoxElems.Num() + Agg.SphylElems.Num() + Agg.TaperedCapsuleElems.Num() + Agg.ConvexElems.Num();
+			const int32 NumTriangleMeshes = NewBodySetup->TriMeshGeometries.Num();
+			const bool bMakesSimple = TraceFlag != CTF_UseComplexAsSimple || NumTriangleMeshes == 0;
+			const bool bMakesComplex = TraceFlag != CTF_UseSimpleAsComplex || NumSimple == 0;
+			CollisionTriangleMeshShapeOffset = bMakesSimple ? NumSimple : 0;
+			const int32 NumShapes = (bMakesSimple ? NumSimple : 0) + (bMakesComplex ? NumTriangleMeshes : 0);
+			// Hit results report the shape in a uint8 (FHitResult::ElementIndex), so shapes past 255 can't be told apart.
+			if (NumShapes > 256 && !bWarnedAboutShapeCount)
+			{
+				bWarnedAboutShapeCount = true;
+				UE_LOG(LogRealtimeMesh, Warning, TEXT("%s: its collision has %d shapes; hit results can only tell the first 256 apart (ElementIndex is 8-bit), so face indices and UVs from hits on later shapes are wrong. Merge buffer sets that collide to stay under it."),
+					*GetName(), NumShapes);
+			}
+		}
+
+		UBodySetup* OldBodySetup = BodySetup;
 		BodySetup = NewBodySetup;
 		UVData = MoveTemp(NewUVData);
 		CurrentCollisionVersion = NewCollisionKey;
 			
 		BroadcastCollisionBodyUpdatedEvent(NewBodySetup);
+
+		// Components have moved to the new body above. Physics shapes still alive hold their own references to the
+		// old geometry, so release the old body's now rather than when it is garbage collected.
+		if (OldBodySetup && OldBodySetup != NewBodySetup)
+		{
+			OldBodySetup->ClearPhysicsMeshes();
+		}
 
 		return ERealtimeMeshCollisionUpdateResult::Updated;
 	}
@@ -425,25 +514,7 @@ void URealtimeMesh::HandleBoundsUpdated()
 
 void URealtimeMesh::HandleRenderProxyRequiresUpdate()
 {
-	// Only dirty the package / snapshot into the transaction buffer for editor meshes whose
-	// data is actually serialized. Procedural meshes updated every editor tick (or any mesh
-	// running in a PIE/game world) would otherwise pay a per-frame Modify() -> package dirty
-	// plus a full transaction snapshot on every render-data change. HasAnyFlags(RF_Transactional)
-	// gates out transient/non-serialized meshes; the world-type check gates out PIE/game.
-	bool bShouldModify = HasAnyFlags(RF_Transactional) && GetPackage() != GetTransientPackage();
-	if (bShouldModify)
-	{
-		if (const UWorld* World = GetWorld())
-		{
-			bShouldModify = World->WorldType == EWorldType::Editor || World->WorldType == EWorldType::EditorPreview;
-		}
-	}
-
-	if (bShouldModify)
-	{
-		Modify();
-	}
-
+	ModifyForRenderDataChange(this);
 	BroadcastRenderDataChangedEvent(true);
 }
 

@@ -9,11 +9,7 @@ It follows the same steps as the plugin's own `ARealtimeMeshExample_Simple_Hello
 
 ## Before you start
 
-You need a C++ ready Unreal project with the plugin installed (see [Installation](../installation/)), and `RealtimeMeshComponent` added to your module's `Build.cs`:
-
-```csharp
-PublicDependencyModuleNames.Add("RealtimeMeshComponent");
-```
+You need a C++ project with the plugin installed and `RealtimeMeshComponent` added to your module's `Build.cs`. See [Installation](../installation/).
 
 ## 1. Make an actor
 
@@ -32,18 +28,21 @@ class MYGAME_API AMyFirstMesh : public ARealtimeMeshActor
 {
 	GENERATED_BODY()
 
+public:
+	AMyFirstMesh();
+
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };
 ```
 
-Building the mesh in `OnConstruction` means it appears the moment you drag the actor into a level, and rebuilds as you move it around. That is what all the shipped examples do.
+Turning on `bDeferGeneration` (a property of `ARealtimeMeshActor`) in the constructor tells the actor to build its mesh in `OnGenerateMesh`. The editor reruns an actor's construction script often: when you place it, change one of its properties, undo, or finish dragging it (and, for a Blueprint, on every mouse move while you drag it). With `bDeferGeneration` on, each of those only asks for a rebuild, and `OnGenerateMesh` runs once, on the next frame. You still see the mesh the moment you drop the actor into a level.
 
-If your geometry is expensive to generate, you probably do not want it rebuilding every time you nudge the actor in the editor. In that case set `bDeferGeneration = true` (a property on `ARealtimeMeshActor`) and put your code in `OnGenerateMesh_Implementation()` instead. That only runs when something explicitly asks for a rebuild.
+If your `BeginPlay` or `Tick` needs the mesh, build it in `OnConstruction` instead (override it, call `Super::OnConstruction` first, and leave `bDeferGeneration` off). An actor spawned during play only runs `OnGenerateMesh` after its `BeginPlay`.
 
 ## 2. Build the geometry
 
-In `OnConstruction`, tell the component which kind of mesh you want. `URealtimeMeshSimple` is the general purpose one, and the closest in feel to `ProceduralMeshComponent`:
+In `OnGenerateMesh`, tell the component which kind of mesh you want. `URealtimeMeshSimple` is the general purpose one, and the closest in feel to `ProceduralMeshComponent`:
 
 ```cpp
 // MyFirstMesh.cpp
@@ -52,10 +51,13 @@ In `OnConstruction`, tell the component which kind of mesh you want. `URealtimeM
 
 using namespace RealtimeMesh;
 
-void AMyFirstMesh::OnConstruction(const FTransform& Transform)
+AMyFirstMesh::AMyFirstMesh()
 {
-	Super::OnConstruction(Transform);
+	bDeferGeneration = true;
+}
 
+void AMyFirstMesh::OnGenerateMesh_Implementation()
+{
 	URealtimeMeshSimple* RealtimeMesh = GetRealtimeMeshComponent()->InitializeRealtimeMesh<URealtimeMeshSimple>();
 
 	// A StreamSet holds the raw mesh data: positions, normals, UVs, triangles, and so on.
@@ -90,11 +92,9 @@ void AMyFirstMesh::OnConstruction(const FTransform& Transform)
 	Builder.AddTriangle(V0, V1, V2, 0);
 ```
 
-Three things worth knowing about that block:
-
-* You need `using namespace RealtimeMesh;` for `FRealtimeMeshStreamSet` and the builder types to resolve.
-* `AddVertex` hands back a small handle you can chain `.Set...()` calls onto, which is why the vertex setup reads as one statement.
-* `EnablePolyGroups()` lets you tag each triangle with a group number. One set of buffers can then be split into several separately rendered pieces. See [Poly Groups](../keyconcepts/meshes/#polygroups).
+* `using namespace RealtimeMesh;` is needed for `FRealtimeMeshStreamSet` and the builder types to resolve.
+* `AddVertex` returns a handle you chain `.Set...()` calls onto.
+* `EnablePolyGroups()` lets you tag each triangle with a group number, so one set of buffers can render as several sections. See [Poly Groups](../keyconcepts/meshes/#poly-groups).
 
 ## 3. Set up a material and hand over the geometry
 
@@ -107,11 +107,12 @@ Material slots go on the mesh object. Then you create a **buffer set**, which is
 	const FRealtimeMeshBufferSetKey GroupKey = FRealtimeMeshBufferSetKey::Create(0, FName("MyTriangle"));
 
 	// Because the StreamSet has poly groups, this creates one section per group automatically.
+	// Each section draws with the material slot of the same number as its poly group.
 	RealtimeMesh->CreateBufferSet(GroupKey, MoveTemp(StreamSet));
 }
 ```
 
-`CreateBufferSet` takes the `StreamSet` by rvalue reference, so pass it with `MoveTemp` as shown. The buffer set then takes ownership of the data instead of copying it, which matters a lot once your meshes get big.
+Passing the `StreamSet` with `MoveTemp` hands ownership to the buffer set instead of copying the data, which matters once meshes get big.
 
 ## 4. See it
 

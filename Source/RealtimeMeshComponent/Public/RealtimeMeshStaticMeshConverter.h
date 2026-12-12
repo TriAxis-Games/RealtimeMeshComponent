@@ -75,9 +75,6 @@ public:
 	bool bWantsNanite = true;*/
 };
 
-/**
- * 
- */
 UCLASS()
 class REALTIMEMESHCOMPONENT_API URealtimeMeshStaticMeshConverter : public UBlueprintFunctionLibrary
 {

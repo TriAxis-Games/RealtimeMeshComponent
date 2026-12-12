@@ -33,13 +33,15 @@ namespace RealtimeMesh
 			SectionGroupComputeWritable = 14,
 			SerializeSectionKeyBufferSlotAndStreamType = 15,
 			SerializeSectionGroupKeySlotIndex = 16,
+			SerializeCollisionMeshName = 17,
+			BufferSetRayTracingOptOut = 18,
+			BufferSetCPUWritable = 19,
 
 			// -----<new versions can be added above this line>-------------------------------------------------
 			VersionPlusOne,
 			LatestVersion = VersionPlusOne - 1
 		};
 
-		// The GUID for this custom version
 		const static FGuid GUID = FGuid(0xAF3DD80C, 0x4C114B25, 0x9C7A9515, 0x5062D6E9);
 	}
 
@@ -68,11 +70,8 @@ namespace RealtimeMesh
 	};
 
 	/**
-	 * Deleter for FRenderResource subclasses managed by TSharedPtr in the COW snapshot
-	 * chain. FRenderResource asserts at destruction if it was initialized but never
-	 * released, so we must call ReleaseResource on the render thread before deleting.
-	 * Because resources are shared across snapshots, only the final-reference drop
-	 * (this deleter) knows it's safe to release.
+	 * TSharedPtr deleter for FRenderResources shared across COW snapshots. Calls ReleaseResource
+	 * and deletes on the render thread; only the last reference knows release is safe.
 	 */
 	template <typename Type>
 	struct FRealtimeMeshRenderResourceDeleter
@@ -105,24 +104,10 @@ namespace RealtimeMesh
 	};
 
 	/**
-	 * Copy-on-write smart pointer for nodes stored in the COW snapshot tree.
-	 *
-	 * Holds a TSharedPtr<T> internally and exposes two distinct access modes:
-	 *   - Read access via Read() / operator-> / operator*    returns `const T&`/`const T*`.
-	 *     Cannot mutate the underlying object, regardless of whether it's shared
-	 *     with a published snapshot or not. The compiler enforces this.
-	 *   - Write access via Write()                            triggers COW if shared.
-	 *     If the underlying TSharedPtr has any other holder (typically a published
-	 *     snapshot that's still alive), Write() clones the object via T::Clone()
-	 *     and rebinds this TCowPtr to the clone. After Write() returns the local
-	 *     pointer is guaranteed unique and the returned T& is safe to mutate.
-	 *
-	 * T must expose a `Clone()` method returning `TSharedRef<T>` (the existing
-	 * convention for RMC proxy node types). The TCowPtr does not itself track
-	 * "was this cloned this batch" — that's still the parent collection's job
-	 * via its TouchedXxxIndices set. TCowPtr's responsibility is the COW
-	 * mechanic at one slot, plus making it impossible to accidentally mutate
-	 * shared state.
+	 * Copy-on-write pointer for nodes in the COW snapshot tree. Reads are const-only; Write()
+	 * clones via T::Clone() (must return TSharedRef<T>) if any other holder, typically a
+	 * published snapshot, shares the object. Tracking which slots were cloned in a batch is
+	 * the owning collection's job.
 	 */
 	template <typename T>
 	class TCowPtr
@@ -137,17 +122,12 @@ namespace RealtimeMesh
 		bool IsValid() const { return Ptr.IsValid(); }
 		explicit operator bool() const { return IsValid(); }
 
-		// ---- Read access — const view ----
 		const T& Read() const { check(IsValid()); return *Ptr; }
 		const T* operator->() const { return Ptr.Get(); }
 		const T& operator*() const { check(IsValid()); return *Ptr; }
 		const T* Get() const { return Ptr.Get(); }
 
-		// ---- Write access — clones if shared ----
-		// Returns a mutable reference to the underlying object. If anyone else
-		// (typically a published snapshot's LOD/buffer-set/section ref) is
-		// holding the same TSharedPtr, this clones the object first so the
-		// mutation does not leak into that snapshot.
+		// Clones first if shared, so the mutation never leaks into a published snapshot.
 		T& Write()
 		{
 			check(IsValid());
@@ -158,18 +138,12 @@ namespace RealtimeMesh
 			return *Ptr;
 		}
 
-		// True iff a Write() call right now would NOT clone (i.e. nobody else
-		// is holding the underlying pointer). After a publish this is false
-		// for snapshot-shared slots and true for slots that were COW'd during
-		// the current batch.
+		// True if Write() would not clone right now.
 		bool IsUnique() const { return Ptr.IsValid() && Ptr.IsUnique(); }
 
-		// Mutable access that NEVER clones. The caller asserts (and this checks)
-		// that the slot is already unique. Unlike Write(), this does not re-test
-		// the refcount, so it cannot clone-and-rebind if another holder appeared
-		// after a prior IsUnique() check — closing the TOCTOU window on the
-		// in-place fast path (a concurrent GT reader must never see this slot
-		// mutated or the underlying pointer swapped).
+		// Mutable access that never clones; the slot must already be unique. Unlike Write(),
+		// it can't clone-and-rebind if another holder appeared after an IsUnique() check, so a
+		// concurrent game-thread reader never sees the pointer swapped.
 		T* GetUniqueUnchecked()
 		{
 			check(IsUnique());
@@ -178,8 +152,6 @@ namespace RealtimeMesh
 
 		void Reset() { Ptr.Reset(); }
 
-		// Const view as a TSharedPtr<const T> — handy when callers need to pass
-		// the underlying ref through APIs that take TSharedPtr.
 		TSharedPtr<const T> ToSharedPtrConst() const { return Ptr; }
 
 		bool operator==(const TCowPtr& Other) const { return Ptr == Other.Ptr; }
@@ -237,27 +209,22 @@ namespace RealtimeMesh
 
 #undef CREATE_RMC_PTR_TYPES
 
-	// Back-compat aliases for the previous "SectionGroup" class names. New code
-	// should use the FRealtimeMeshBufferSet* names; the old aliases keep external
-	// callers and existing user code compiling without modification.
-	using FRealtimeMeshSectionGroupProxy             = FRealtimeMeshBufferSetProxy;
-	using FRealtimeMeshSectionGroupProxyRef          = FRealtimeMeshBufferSetProxyRef;
-	using FRealtimeMeshSectionGroupProxyPtr          = FRealtimeMeshBufferSetProxyPtr;
-	using FRealtimeMeshSectionGroupProxyWeakPtr      = FRealtimeMeshBufferSetProxyWeakPtr;
-	using FRealtimeMeshSectionGroupProxyConstRef     = FRealtimeMeshBufferSetProxyConstRef;
-	using FRealtimeMeshSectionGroupProxyConstPtr     = FRealtimeMeshBufferSetProxyConstPtr;
-	using FRealtimeMeshSectionGroupProxyConstWeakPtr = FRealtimeMeshBufferSetProxyConstWeakPtr;
+	// Old SectionGroup names of the buffer set types.
+	using FRealtimeMeshSectionGroupProxy UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxy.") = FRealtimeMeshBufferSetProxy;
+	using FRealtimeMeshSectionGroupProxyRef UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyRef.") = FRealtimeMeshBufferSetProxyRef;
+	using FRealtimeMeshSectionGroupProxyPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyPtr.") = FRealtimeMeshBufferSetProxyPtr;
+	using FRealtimeMeshSectionGroupProxyWeakPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyWeakPtr.") = FRealtimeMeshBufferSetProxyWeakPtr;
+	using FRealtimeMeshSectionGroupProxyConstRef UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyConstRef.") = FRealtimeMeshBufferSetProxyConstRef;
+	using FRealtimeMeshSectionGroupProxyConstPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyConstPtr.") = FRealtimeMeshBufferSetProxyConstPtr;
+	using FRealtimeMeshSectionGroupProxyConstWeakPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetProxyConstWeakPtr.") = FRealtimeMeshBufferSetProxyConstWeakPtr;
 
-	using FRealtimeMeshSectionGroup                  = FRealtimeMeshBufferSet;
-	using FRealtimeMeshSectionGroupRef               = FRealtimeMeshBufferSetRef;
-	using FRealtimeMeshSectionGroupPtr               = FRealtimeMeshBufferSetPtr;
-	using FRealtimeMeshSectionGroupWeakPtr           = FRealtimeMeshBufferSetWeakPtr;
-	using FRealtimeMeshSectionGroupConstRef          = FRealtimeMeshBufferSetConstRef;
-	using FRealtimeMeshSectionGroupConstPtr          = FRealtimeMeshBufferSetConstPtr;
-	using FRealtimeMeshSectionGroupConstWeakPtr      = FRealtimeMeshBufferSetConstWeakPtr;
-
-	// DUP-015: TFixedLODArray alias-template is defined once in Core/RealtimeMeshCoreFwd.h
-	// (included above), so it is intentionally not redefined here.
+	using FRealtimeMeshSectionGroup UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSet.") = FRealtimeMeshBufferSet;
+	using FRealtimeMeshSectionGroupRef UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetRef.") = FRealtimeMeshBufferSetRef;
+	using FRealtimeMeshSectionGroupPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetPtr.") = FRealtimeMeshBufferSetPtr;
+	using FRealtimeMeshSectionGroupWeakPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetWeakPtr.") = FRealtimeMeshBufferSetWeakPtr;
+	using FRealtimeMeshSectionGroupConstRef UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetConstRef.") = FRealtimeMeshBufferSetConstRef;
+	using FRealtimeMeshSectionGroupConstPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetConstPtr.") = FRealtimeMeshBufferSetConstPtr;
+	using FRealtimeMeshSectionGroupConstWeakPtr UE_DEPRECATED(5.8, "Use FRealtimeMeshBufferSetConstWeakPtr.") = FRealtimeMeshBufferSetConstWeakPtr;
 
 	class FRealtimeMeshGPUBuffer;
 }

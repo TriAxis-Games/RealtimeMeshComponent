@@ -8,33 +8,33 @@ public class RealtimeMeshEditor : ModuleRules
     public RealtimeMeshEditor(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
-        //bUseUnity = false;
         IncludeOrderVersion = EngineIncludeOrderVersion.Latest;
 
         PublicDependencyModuleNames.AddRange(
             new string[]
             {
-                "Core", "RealtimeMeshComponent", "AssetTools", "BlueprintGraph"
+                "Core",
+                "CoreUObject",
+                "RealtimeMeshComponent",
+                // Included by the public headers (widgets, commands, the details customization, the settings class).
+                "Slate",
+                "SlateCore",
+                "PropertyEditor",
+                "DeveloperSettings",
             }
         );
 
         PrivateDependencyModuleNames.AddRange(
             new string[]
             {
-                "CoreUObject",
                 "Engine",
-                "Slate",
-                "SlateCore",
+                "AssetTools",
                 "UnrealEd",
                 "ToolMenus",
                 "Projects",
                 "RenderCore",
                 "RHI",
-                "PropertyEditor",
-                "EditorStyle",
-                "EditorWidgets",
                 "ContentBrowser",
-                "DeveloperSettings",
             }
         );
 

@@ -7,9 +7,8 @@
 #include "RealtimeMeshExample_Simple_LODs.generated.h"
 
 /**
- * Demonstrates multiple LODs. Each LOD holds a box at a different rotation and
- * color so the LOD transitions are obvious as the camera moves. Shows AddLOD,
- * per-LOD screen-size config, and that section groups are keyed per LOD.
+ * Multiple LODs, each a box at a different rotation and color so the switches are
+ * easy to see. Shows AddLOD, per-LOD screen sizes, and buffer sets keyed per LOD.
  */
 UCLASS()
 class REALTIMEMESHEXAMPLES_API ARealtimeMeshExample_Simple_LODs : public ARealtimeMeshExampleActor
@@ -20,5 +19,5 @@ public:
 	ARealtimeMeshExample_Simple_LODs();
 
 protected:
-	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void OnGenerateMesh_Implementation() override;
 };

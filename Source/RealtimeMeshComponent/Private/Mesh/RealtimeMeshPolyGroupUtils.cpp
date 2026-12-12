@@ -6,22 +6,36 @@
 #include "Core/RealtimeMeshDataStream.h"
 #include "Core/RealtimeMeshDataTypes.h"
 #include "Core/RealtimeMeshLayoutDispatch.h"
+#include <atomic>
 
 using namespace RealtimeMesh;
 
-// Internal plumbing for the public entry points in RealtimeMeshPolyGroupUtils.h.
-// Deliberately not part of the public surface: the remap-table helpers feed
-// OrganizeTrianglesByPolygonGroup, and the segment/range gatherers feed
-// GetStreamRangesFromPolyGroups[DepthOnly].
+// Internal helpers for RealtimeMeshPolyGroupUtils.h; deliberately not public.
 namespace RealtimeMeshAlgo::Private
 {
-	// Single copy of the per-segment min/max vertex-index scan (DUP-013). Scans the
-	// triangles of one polygon-group segment for their vertex-index span and, when the
-	// segment is non-degenerate, records the resulting stream range under its group index.
+	// Logged once: a mesh with the problem would log it on every update.
+	void WarnPolyGroupHasSeveralRuns(int32 PolyGroupIndex)
+	{
+		static std::atomic<bool> bWarned(false);
+		if (!bWarned.exchange(true, std::memory_order_relaxed))
+		{
+			UE_LOG(LogRealtimeMeshInterface, Warning, TEXT("Poly group %d's triangles aren't contiguous; its section draws only the first run of them. ")
+				TEXT("Sort the triangles by poly group first (OrganizeTrianglesByPolyGroup). Logged once."), PolyGroupIndex);
+		}
+	}
+
+	// Records the vertex/index range of one polygon-group segment under its group index, unless degenerate. A group
+	// that already has a range keeps it: a section draws one range.
 	template <typename IndexType>
 	void AccumulateStreamRangeForPolyGroup(const FRealtimeMeshPolygonGroupRange& PolyGroup, TConstArrayView<const IndexType> Indices,
 	                                       TMap<int32, FRealtimeMeshStreamRange>& OutStreamRanges)
 	{
+		if (OutStreamRanges.Contains(PolyGroup.PolygonGroupIndex))
+		{
+			WarnPolyGroupHasSeveralRuns(PolyGroup.PolygonGroupIndex);
+			return;
+		}
+
 		int32 MinVertexIndex = Indices[PolyGroup.StartIndex * 3];
 		int32 MaxVertexIndex = MinVertexIndex;
 		const int32 MinTriangleIndex = PolyGroup.StartIndex;
@@ -50,13 +64,12 @@ namespace RealtimeMeshAlgo::Private
 	{
 		check(PolygonGroups.Num() == OutRemapTable.Num());
 
-		// Fill with starting data 0...N
 		for (int32 Index = 0; Index < OutRemapTable.Num(); Index++)
 		{
 			OutRemapTable[Index] = Index;
 		}
 
-		// Run stable sort on the remap table, using the polygon group indices as the sorting index
+		// Stable so triangle order within each group is preserved.
 		Algo::StableSortBy(OutRemapTable, [&PolygonGroups](int32 Index)
 		{
 			return PolygonGroups[Index];
@@ -73,23 +86,24 @@ namespace RealtimeMeshAlgo::Private
 			});
 	}
 
-	void ApplyRemapTableToStream(TArrayView<uint32> RemapTable, FRealtimeMeshStream& Stream)
+	// Each remap entry moves RowsPerEntry rows: 3 for a triangle stream with one index per row.
+	void ApplyRemapTableToStream(TArrayView<uint32> RemapTable, FRealtimeMeshStream& Stream, int32 RowsPerEntry = 1)
 	{
-		check(RemapTable.Num() == Stream.Num());
+		check(RemapTable.Num() * RowsPerEntry == Stream.Num());
 		FRealtimeMeshStream NewData(Stream.GetStreamKey(), Stream.GetLayout());
 		NewData.SetNumUninitialized(Stream.Num());
 
+		const SIZE_T EntrySize = static_cast<SIZE_T>(Stream.GetStride()) * RowsPerEntry;
 		for (int32 Index = 0; Index < RemapTable.Num(); Index++)
 		{
-			const int32 OldIndex = RemapTable[Index];
-			FMemory::Memcpy(NewData.GetData() + Index * Stream.GetStride(), Stream.GetData() + OldIndex * Stream.GetStride(), Stream.GetStride());
+			const SIZE_T OldIndex = RemapTable[Index];
+			FMemory::Memcpy(NewData.GetData() + Index * EntrySize, Stream.GetData() + OldIndex * EntrySize, EntrySize);
 		}
 
 		Stream = MoveTemp(NewData);
 	}
 
-	// Walks a run-length view of the polygroup index list, invoking the callback once
-	// per contiguous segment.
+	// Invokes the callback once per contiguous run of the same polygroup index.
 	template <typename PolygonGroupType>
 	void GatherSegmentsFromPolygonGroupIndices(TConstArrayView<const PolygonGroupType> PolygonGroupIndices,
 	                                           const TFunctionRef<void(const FRealtimeMeshPolygonGroupRange& NewSegment)>& OnAddNewSegmentFunction)
@@ -122,15 +136,34 @@ namespace RealtimeMeshAlgo::Private
 	void GatherStreamRangesFromPolyGroupRanges(TConstArrayView<const FRealtimeMeshPolygonGroupRange> PolygonGroupSegments, TConstArrayView<const IndexType> Indices,
 	                                           TMap<int32, FRealtimeMeshStreamRange>& OutStreamRanges)
 	{
-		for (const auto& PolyGroup : PolygonGroupSegments)
+		const int32 NumTriangles = Indices.Num() / 3;
+		bool bReportedBadSegment = false;
+		for (FRealtimeMeshPolygonGroupRange PolyGroup : PolygonGroupSegments)
 		{
-			// Bail if this segment has no triangles
 			if (PolyGroup.Count < 1)
 			{
 				continue;
 			}
 
-			// DUP-013: shared per-segment scan (see AccumulateStreamRangeForPolyGroup)
+			// Segments come from the caller's stream, so they can point past the triangles: those are cut off.
+			const int64 End = static_cast<int64>(PolyGroup.StartIndex) + PolyGroup.Count;
+			if (PolyGroup.StartIndex < 0 || End > NumTriangles)
+			{
+				if (!bReportedBadSegment)
+				{
+					UE_LOG(LogRealtimeMeshInterface, Error, TEXT("Poly group segment (group %d, triangles %d to %lld) is outside the %d triangles; the part outside isn't drawn."),
+						PolyGroup.PolygonGroupIndex, PolyGroup.StartIndex, End - 1, NumTriangles);
+					bReportedBadSegment = true;
+				}
+				const int32 Start = FMath::Clamp(PolyGroup.StartIndex, 0, NumTriangles);
+				PolyGroup.Count = static_cast<int32>(FMath::Clamp<int64>(End, Start, NumTriangles) - Start);
+				PolyGroup.StartIndex = Start;
+				if (PolyGroup.Count < 1)
+				{
+					continue;
+				}
+			}
+
 			AccumulateStreamRangeForPolyGroup(PolyGroup, Indices, OutStreamRanges);
 		}
 	}
@@ -158,21 +191,17 @@ namespace RealtimeMeshAlgo::Private
 	void GatherStreamRangesFromPolyGroupIndices(TConstArrayView<const PolygonGroupType> PolygonGroupIndices, TConstArrayView<const IndexType> Indices,
 	                                            TMap<int32, FRealtimeMeshStreamRange>& OutStreamRanges)
 	{
-		ensure(Indices.Num() >= PolygonGroupIndices.Num() * 3);
 		if (PolygonGroupIndices.Num() < 1 || Indices.Num() < 3)
 		{
 			return;
 		}
 
+		// Extra poly group rows (more than there are triangles) have nothing to draw.
 		const int32 MaxTriangleCount = FMath::Min(PolygonGroupIndices.Num(), Indices.Num() / 3);
 
 		GatherSegmentsFromPolygonGroupIndices(PolygonGroupIndices.Slice(0, MaxTriangleCount), [&](const FRealtimeMeshPolygonGroupRange& PolyGroup)
 		{
-			if (!OutStreamRanges.Contains(PolyGroup.PolygonGroupIndex))
-			{
-				// DUP-013: shared per-segment scan (see AccumulateStreamRangeForPolyGroup)
-				AccumulateStreamRangeForPolyGroup(PolyGroup, Indices, OutStreamRanges);
-			}
+			AccumulateStreamRangeForPolyGroup(PolyGroup, Indices, OutStreamRanges);
 		});
 	}
 
@@ -180,8 +209,6 @@ namespace RealtimeMeshAlgo::Private
 	void GatherStreamRangesFromPolyGroupIndices(TConstArrayView<const PolygonGroupType> PolygonGroupIndices, const FRealtimeMeshStream& Indices,
 	                                            TMap<int32, FRealtimeMeshStreamRange>& OutStreamRanges)
 	{
-		// DUP-013: converged the hand-rolled uint16/int16/uint32/int32 if-chain onto the
-		// shared TElementDispatch mechanism (same type order, same per-type code path).
 		const bool bDispatched = TElementDispatch<uint16, int16, uint32, int32>::Visit(Indices,
 			[&](auto View)
 			{
@@ -204,16 +231,16 @@ namespace RealtimeMeshAlgo::Private
 	}
 }
 
-bool RealtimeMeshAlgo::OrganizeTrianglesByPolygonGroup(FRealtimeMeshStream& IndexStream, FRealtimeMeshStream& PolygonGroupStream,
+bool RealtimeMeshAlgo::OrganizeTrianglesByPolyGroup(FRealtimeMeshStream& IndexStream, FRealtimeMeshStream& PolygonGroupStream,
                                                        TArrayView<uint32> OutRemapTable)
 {
-	// Make sure triangle count and polygon group indices length are the same
-	if ((IndexStream.Num() * IndexStream.GetNumElements() / 3) != PolygonGroupStream.Num())
+	// Three indices per row, or one (three rows per triangle).
+	const int32 RowsPerTriangle = IndexStream.GetNumElements() == 3 ? 1 : (IndexStream.GetNumElements() == 1 ? 3 : 0);
+	if (RowsPerTriangle == 0 || IndexStream.Num() != PolygonGroupStream.Num() * RowsPerTriangle)
 	{
 		return false;
 	}
 
-	// Make sure the remap table is the same length as the polygon group stream
 	if (OutRemapTable.Num() != PolygonGroupStream.Num())
 	{
 		return false;
@@ -221,20 +248,19 @@ bool RealtimeMeshAlgo::OrganizeTrianglesByPolygonGroup(FRealtimeMeshStream& Inde
 
 	if (Private::GenerateSortedRemapTable(PolygonGroupStream, OutRemapTable))
 	{
-		Private::ApplyRemapTableToStream(OutRemapTable, IndexStream);
+		Private::ApplyRemapTableToStream(OutRemapTable, IndexStream, RowsPerTriangle);
 		Private::ApplyRemapTableToStream(OutRemapTable, PolygonGroupStream);
 		return true;
 	}
 	return false;
 }
 
-bool RealtimeMeshAlgo::OrganizeTrianglesByPolygonGroup(FRealtimeMeshStreamSet& InStreamSet, const FRealtimeMeshStreamKey& IndexStreamKey,
+bool RealtimeMeshAlgo::OrganizeTrianglesByPolyGroup(FRealtimeMeshStreamSet& InStreamSet, const FRealtimeMeshStreamKey& IndexStreamKey,
                                                        const FRealtimeMeshStreamKey& PolygonGroupStreamKey, TArray<uint32>* OutRemapTable)
 {
 	FRealtimeMeshStream* IndexStream = InStreamSet.Find(IndexStreamKey);
 	FRealtimeMeshStream* PolygonGroupStream = InStreamSet.Find(PolygonGroupStreamKey);
 
-	// Do we have both streams?
 	if (!IndexStream || !PolygonGroupStream)
 	{
 		return false;
@@ -244,7 +270,7 @@ bool RealtimeMeshAlgo::OrganizeTrianglesByPolygonGroup(FRealtimeMeshStreamSet& I
 	TArray<uint32>* RemapTable = OutRemapTable ? OutRemapTable : &Temp;
 	RemapTable->SetNumUninitialized(PolygonGroupStream->Num());
 
-	return OrganizeTrianglesByPolygonGroup(*IndexStream, *PolygonGroupStream, *RemapTable);
+	return OrganizeTrianglesByPolyGroup(*IndexStream, *PolygonGroupStream, *RemapTable);
 }
 
 TOptional<TMap<int32, FRealtimeMeshStreamRange>> RealtimeMeshAlgo::GetStreamRangesFromPolyGroups(const FRealtimeMeshStreamSet& Streams,
@@ -272,8 +298,10 @@ TOptional<TMap<int32, FRealtimeMeshStreamRange>> RealtimeMeshAlgo::GetStreamRang
 	return TOptional<TMap<int32, FRealtimeMeshStreamRange>>();
 }
 
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 TOptional<TMap<int32, FRealtimeMeshStreamRange>> RealtimeMeshAlgo::GetStreamRangesFromPolyGroupsDepthOnly(const FRealtimeMeshStreamSet& Streams)
 {
 	return GetStreamRangesFromPolyGroups(Streams, FRealtimeMeshStreams::DepthOnlyTriangles, FRealtimeMeshStreams::DepthOnlyPolyGroups,
 	                                     FRealtimeMeshStreams::DepthOnlyPolyGroupSegments);
 }
+PRAGMA_ENABLE_DEPRECATION_WARNINGS

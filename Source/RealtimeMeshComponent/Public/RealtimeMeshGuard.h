@@ -8,9 +8,7 @@ namespace RealtimeMesh
 {
 	namespace Threading::Private
 	{
-		// We use 32 bits to store our depths (16 read and 16 write) allowing a maximum
-		// recursive lock of depth 65,536. This unions to whatever the platform ptr size
-		// is so we can store this directly into TLS without allocating more storage
+		// Per-thread recursive read/write depth for one guard (16 bits each).
 		class FRealtimeMeshGuardThreadState
 		{
 		public:
@@ -28,13 +26,13 @@ namespace RealtimeMesh
 
 	
 	/**
-	 * Recursive Read/Write lock object for protecting realtime mesh data.
+	 * Recursive read/write lock protecting realtime mesh data. A thread may nest reads and writes, and
+	 * read while writing, but upgrading a held read lock to write is a check() failure.
+	 * Fairness follows the underlying FRWLock.
 	 *
-	 * The lock also allows a thread to recursively lock data to avoid deadlocks on repeated writes
-	 * or undefined behavior for nesting read locks.
-	 *
-	 * Fairness is determined by the underlying platform FRWLock type as this lock uses FRWLock
-	 * as it's internal primitive
+	 * Releasing the last write lock while still holding reads (write->read downgrade) is not atomic:
+	 * the write lock is released, then the read lock taken, so another writer can run in between.
+	 * Re-check anything read under the write lock before relying on it under the read lock.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshGuard
 	{

@@ -6,6 +6,7 @@
 #include "RealtimeMeshComponentModule.h"
 #include "RenderGraphBuilder.h"
 #include "RenderProxy/RealtimeMeshProxy.h"
+#include "RenderProxy/RealtimeMeshVertexFactory.h"
 #include "RealtimeMeshRenderHooks.h"
 #include "SceneView.h"
 
@@ -23,9 +24,10 @@ void FRealtimeMeshSceneViewExtension::BeginRenderViewFamily(FSceneViewFamily& In
 
 void FRealtimeMeshSceneViewExtension::PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily)
 {
-	// Broadcast the pre-render extension point inside this frame's RDG graph, before the base pass
-	// that consumes RMC geometry. External modules (e.g. RealtimeMeshCompute's provider driver)
-	// register hooks here to record RDG passes that write compute-writable mesh streams.
+	// Motion vectors for meshes whose PositionPrev was written from the CPU since the last frame.
+	RealtimeMesh::ApplyQueuedPrevPositionFrameStamps(GraphBuilder.RHICmdList, static_cast<uint32>(InViewFamily.FrameCounter));
+
+	// Runs inside this frame's RDG graph before the base pass, so hooks can write mesh streams the base pass reads.
 	if (RealtimeMesh::OnRealtimeMeshPreRenderFrame().IsBound())
 	{
 		RealtimeMesh::FRealtimeMeshRenderFrameInfo Frame;
@@ -33,6 +35,7 @@ void FRealtimeMeshSceneViewExtension::PreRenderViewFamily_RenderThread(FRDGBuild
 		Frame.DeltaSeconds = InViewFamily.Time.GetDeltaWorldTimeSeconds();
 		Frame.FrameNumber = InViewFamily.FrameNumber;
 		Frame.FrameCounter = static_cast<uint32>(InViewFamily.FrameCounter);
+		Frame.Scene = InViewFamily.Scene;
 		RealtimeMesh::OnRealtimeMeshPreRenderFrame().Broadcast(GraphBuilder, Frame);
 	}
 }

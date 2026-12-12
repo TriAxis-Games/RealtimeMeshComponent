@@ -72,4 +72,9 @@ void FRealtimeMeshEditorCommands::RegisterCommands()
 	UI_COMMAND(IssuesAction, "Open RMC Issue Tracker", "Open the RMC issue tracker on GitHub if you have found a bug and want to report it!", EUserInterfaceActionType::Button, FInputChord());
 }
 
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+RealtimeMeshMenuExtension::RealtimeMeshMenuExtension() = default;
+RealtimeMeshMenuExtension::~RealtimeMeshMenuExtension() = default;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+
 #undef LOCTEXT_NAMESPACE

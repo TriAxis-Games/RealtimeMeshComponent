@@ -9,44 +9,23 @@
 namespace RealtimeMesh
 {
 	/**
-	 * Debug line index buffer that generates linear indices for line rendering
-	 * Pattern: [0, 1, 2, 3, 4, 5, ...] for shader-based line generation
+	 * Shared sequential index buffer [0, 1, 2, ...]; the shader derives each debug line's endpoints from it.
+	 * Part of RMC's debug drawing, not an extension point.
 	 */
 	class FRealtimeMeshDebugLineIndexBuffer : public FIndexBuffer
 	{
 	public:
-		static const uint32 MaxDebugVertices = 32768; // Support up to 32k vertices
+		static const uint32 MaxDebugVertices = 32768;
 		
 		virtual void InitRHI(FRHICommandListBase& RHICmdList) override;
 		virtual void ReleaseRHI() override;
 		
-		static TSharedPtr<FRealtimeMeshDebugLineIndexBuffer> Get()
-		{
-			static TWeakPtr<FRealtimeMeshDebugLineIndexBuffer> WeakInstance;
-			TSharedPtr<FRealtimeMeshDebugLineIndexBuffer> SharedInstance = WeakInstance.Pin();
-			
-			if (!SharedInstance.IsValid())
-			{
-				// Custom deleter that releases render resources before deletion
-				auto Deleter = [](FRealtimeMeshDebugLineIndexBuffer* Buffer)
-				{
-					if (Buffer->IsInitialized())
-					{
-						Buffer->ReleaseResource();
-					}
-					delete Buffer;
-				};
-				
-				SharedInstance = MakeShareable(new FRealtimeMeshDebugLineIndexBuffer(), MoveTemp(Deleter));
-				WeakInstance = SharedInstance;
-			}
-			
-			return SharedInstance;
-		}
+		// The one shared buffer, a global render resource initialized with the RHI. The pointer doesn't own it.
+		REALTIMEMESHCOMPONENT_API static TSharedPtr<FRealtimeMeshDebugLineIndexBuffer> Get();
 	};
 	/**
-	 * Debug vertex factory for rendering normals, tangents, and binormals as lines
-	 * Generates line geometry on-the-fly from existing mesh vertex data
+	 * Draws normals, tangents and binormals as lines generated in the shader from the mesh's vertex data.
+	 * Part of RMC's debug drawing, not an extension point.
 	 */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshDebugVertexFactory : public FRealtimeMeshVertexFactory
 	{
@@ -74,31 +53,24 @@ namespace RealtimeMesh
 
 		virtual ~FRealtimeMeshDebugVertexFactory() override;
 
-		// Debug mode flags
 		enum EDebugMode
 		{
 			None = 0,
 			Normals = 1 << 0,
 			Tangents = 1 << 1, 
 			Binormals = 1 << 2,
-			VertexColors = 1 << 3
+			VertexColors UE_DEPRECATED(5.8, "The debug lines don't draw vertex colors; r.RealtimeMesh.ShowVertexColors shows them on the mesh.") = 1 << 3
 		};
 
 		void SetDebugMode(uint32 InDebugMode) { DebugMode = InDebugMode; }
 		void SetLineLength(float InLineLength) { LineLength = InLineLength; }
 
-		/**
-		 * Should we cache the material's shadertype on this platform with this vertex factory? 
-		 */
 		static bool ShouldCompilePermutation(const FVertexFactoryShaderPermutationParameters& Parameters);
 
 		static void ModifyCompilationEnvironment(const FVertexFactoryShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment);
 
 		static void ValidateCompiledResult(const FVertexFactoryType* Type, EShaderPlatform Platform, const FShaderParameterMap& ParameterMap, TArray<FString>& OutErrors);
 
-		/**
-		 * Initialize the vertex factory with GPU buffers for debug rendering
-		 */
 		virtual void Initialize(FRHICommandListBase& RHICmdList, const TMap<FRealtimeMeshStreamKey, TSharedPtr<FRealtimeMeshGPUBuffer>>& Buffers) override;
 
 		virtual void InitRHI(FRHICommandListBase& RHICmdList) override;
@@ -115,22 +87,18 @@ namespace RealtimeMesh
 
 		virtual bool GatherVertexBufferResources(struct FRealtimeMeshResourceReferenceList& ActiveResources) const override;
 
-		// Getters for shader parameter access
 		uint32 GetDebugMode() const { return DebugMode; }
 		float GetLineLength() const { return LineLength; }
 
-		// PROXY-F16: rebuild the uniform buffer from the current debug CVars/params.
-		// The uniform buffer bakes the debug mode bitmask + line length at creation
-		// time, so a cached VF that outlives a CVar change must be refreshed for the
-		// change to take effect. Render thread only.
+		// The uniform buffer bakes in the debug mode and line length, so a cached factory must call this
+		// after SetDebugMode or SetLineLength. Render thread only.
 		void RefreshUniformBuffer();
 
 	private:
-		// Create uniform buffer specific to debug vertex factory needs
 		TUniformBufferRef<FLocalVertexFactoryUniformShaderParameters> CreateDebugVertexFactoryUniformBuffer() const;
 
 	public:
-		FDataType Data; // Make public so shader parameters can access it
+		FDataType Data; // Public for the shader parameters
 		
 	protected:
 		uint32 DebugMode;
@@ -140,11 +108,10 @@ namespace RealtimeMesh
 		TSet<TWeakPtr<FRealtimeMeshVertexBuffer>> InUseVertexBuffers;
 		TUniformBufferRef<FLocalVertexFactoryUniformShaderParameters> UniformBuffer;
 		
-		// Hold shared reference to keep the debug index buffer alive
+		// Unused: the shared debug index buffer is a global resource.
 		TSharedPtr<FRealtimeMeshDebugLineIndexBuffer> DebugIndexBuffer;
 	};
 
-	/** Shader parameter class for debug vertex factory */
 	class REALTIMEMESHCOMPONENT_API FRealtimeMeshDebugVertexFactoryShaderParameters : public FVertexFactoryShaderParameters
 	{
 		DECLARE_TYPE_LAYOUT(FRealtimeMeshDebugVertexFactoryShaderParameters, NonVirtual);
@@ -164,6 +131,6 @@ namespace RealtimeMesh
 			FVertexInputStreamArray& VertexStreams) const;
 
 	private:
-		// No individual parameters - we'll use the uniform buffer approach like LocalVertexFactory
+		// No loose parameters; everything goes through the uniform buffer, as in LocalVertexFactory.
 	};
 }

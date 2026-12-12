@@ -27,26 +27,18 @@ namespace RealtimeMesh
 
 	FRealtimeMeshProxy::~FRealtimeMeshProxy()
 	{
-		// Versions are destroyed on the render thread when the last scene proxy
-		// referencing them is torn down. Resource releases for RHI children fan
-		// out from here through the LOD/BS TCowPtr destructors.
+		// Child RHI resources are released from here through the LOD/buffer set destructors.
 		check(IsInRenderingThread());
 	}
 
 	ERHIFeatureLevel::Type FRealtimeMeshProxy::GetRHIFeatureLevel() const
 	{
-		// NOTE (IDIOM-008): reports the max RHI feature level rather than the
-		// scene's actual feature level, which is not threaded through to the proxy
-		// here. Adequate for current callers; a per-scene value would be needed for
-		// correct behavior on a mixed/lower-feature-level scene.
+		// Max RHI level, not the scene's (not available here); wrong for a lower-feature-level scene.
 		return GMaxRHIFeatureLevel;
 	}
 
 	TRange<float> FRealtimeMeshProxy::GetScreenSizeRangeForLOD(const FRealtimeMeshLODKey& LODKey) const
 	{
-		// PROXY-F21: ranges are immutable after publish and precomputed by
-		// UpdatedCachedState — read the cached flat array instead of pinning shared
-		// ptrs and rescanning the mask per LOD per view per frame.
 		const int32 LODIndex = LODKey.Index();
 		if (ScreenSizeRanges.IsValidIndex(LODIndex))
 		{
@@ -55,34 +47,33 @@ namespace RealtimeMesh
 		return TRange<float>(0.0f, TNumericLimits<float>::Max());
 	}
 
-	TRange<float> FRealtimeMeshProxy::ComputeScreenSizeRangeForLOD(int32 LODIndex) const
+	float FRealtimeMeshProxy::GetLODScreenSize(const FRealtimeMeshLODKey& LODKey) const
 	{
-		const auto GetLODByIndex = [&](int32 Index) -> FRealtimeMeshLODProxyConstPtr
-		{
-			return LODs.IsValidIndex(Index) ? LODs[Index].ToSharedPtrConst() : FRealtimeMeshLODProxyConstPtr();
-		};
+		const int32 LODIndex = LODKey.Index();
+		return LODs.IsValidIndex(LODIndex) && LODs[LODIndex].IsValid() ? LODs[LODIndex]->GetScreenSize() : 0.0f;
+	}
 
-		// Special case for LOD 0 as there's no higher lod to get the max screen size from
-		if (LODIndex == 0)
+	int32 FRealtimeMeshProxy::GetLODForScreenRadiusSquared(float ScreenRadiusSquared, int32 MinLOD) const
+	{
+		int32 FirstEligible = INDEX_NONE;
+		for (int32 Position = ActiveLODIndices.Num() - 1; Position >= 0; --Position)
 		{
-			const auto LOD = GetLODByIndex(LODIndex);
-			return TRange<float>(LOD.IsValid() ? LOD->GetScreenSize() : 0.0f, TNumericLimits<float>::Max());
+			const int32 LODIndex = ActiveLODIndices[Position];
+			if (LODIndex < MinLOD)
+			{
+				break;
+			}
+			if (FMath::Square(GetLODScreenSize(LODIndex) * 0.5f) > ScreenRadiusSquared)
+			{
+				return LODIndex;
+			}
+			FirstEligible = LODIndex;
 		}
-
-		// Find previous active lod
-		const int32 NextActive = ScreenPercentageNextLODMask.FindFrom(true, REALTIME_MESH_MAX_LOD_INDEX - (LODIndex - 1));
-
-		// If there is no valid lod higher than us, then we just use max value for the upper end
-		if (NextActive == INDEX_NONE)
+		if (FirstEligible == INDEX_NONE && ActiveLODIndices.Num() > 0)
 		{
-			const auto LOD = GetLODByIndex(LODIndex);
-			return TRange<float>(LOD.IsValid() ? LOD->GetScreenSize() : 0.0f, TNumericLimits<float>::Max());
+			return ActiveLODIndices.Last();
 		}
-
-		const auto LowerLOD = GetLODByIndex(LODIndex);
-		const auto UpperLOD = GetLODByIndex(REALTIME_MESH_MAX_LOD_INDEX - NextActive);
-		return TRange<float>(LowerLOD.IsValid() ? LowerLOD->GetScreenSize() : 0.0f,
-			UpperLOD.IsValid() ? UpperLOD->GetScreenSize() : TNumericLimits<float>::Max());
+		return FirstEligible;
 	}
 
 	void FRealtimeMeshProxy::SetNaniteResources_RT(FRealtimeMeshNaniteResourcesPtr&& InNaniteResources)
@@ -99,9 +90,7 @@ namespace RealtimeMesh
 				UE_LOG(LogRealtimeMesh, Warning, TEXT("SetNaniteResources_RT: Incoming Nanite resources have no valid data"));
 			}
 
-			// Shared so multiple proxy versions / scene proxies can pin the same
-			// underlying resources; release happens via the custom deleter once
-			// every reference drops.
+			// Shared across proxy versions; the deleter destroys the resources once the last reference drops.
 			NaniteResources = MakeShareable(InNaniteResources.Release(), [](FRealtimeMeshNaniteResources* Resources)
 			{
 				if (Resources)
@@ -116,21 +105,22 @@ namespace RealtimeMesh
 			UE_LOG(LogRealtimeMesh, Verbose, TEXT("SetNaniteResources_RT: Clearing Nanite resources"));
 			NaniteResources.Reset();
 		}
+		SetHasNaniteData_GT(NaniteResources.IsValid() && NaniteResources->HasValidData());
 	}
 
 	void FRealtimeMeshProxy::SetNaniteResources_RT(const TSharedPtr<FRealtimeMeshNaniteResources>& InNaniteResources)
 	{
 		check(IsInRenderingThread());
 
-		// Nanite resource-sharing: the instance arrives already initialized/registered and already wrapped
-		// in a shared pointer with its custom deleter, so this is a plain refcount bump — no MakeShareable,
-		// no re-registration. Multiple proxy versions / scene proxies pin the same underlying registration.
+		// Already registered and wrapped with its deleter, so just share it.
 		NaniteResources = InNaniteResources;
+		SetHasNaniteData_GT(NaniteResources.IsValid() && NaniteResources->HasValidData());
 	}
 
 	void FRealtimeMeshProxy::ClearNaniteResources_RT()
 	{
 		NaniteResources.Reset();
+		SetHasNaniteData_GT(false);
 	}
 
 	void FRealtimeMeshProxy::SetDistanceField(FRealtimeMeshDistanceField&& InDistanceField)
@@ -144,7 +134,7 @@ namespace RealtimeMesh
 	{
 		check(IsInRenderingThread());
 
-		// API-L8: the snapshot is shared/immutable so we copy (not move) into rendering data.
+		// Copy, not move: the snapshot is shared.
 		DistanceField = MakeShared<const FDistanceFieldVolumeData>(InDistanceField->CreateRenderingData());
 	}
 
@@ -159,7 +149,7 @@ namespace RealtimeMesh
 	{
 		check(IsInRenderingThread());
 
-		// API-L8: the snapshot is shared/immutable so we copy (not move) into rendering data.
+		// Copy, not move: the snapshot is shared.
 		CardRepresentation = MakeShared<const FCardRepresentationData>(InCardRepresentation->CreateRenderingData());
 	}
 
@@ -179,8 +169,7 @@ namespace RealtimeMesh
 		{
 			return nullptr;
 		}
-		// .Write() clones the LOD if it's still shared with an older published
-		// version, then rebinds Slot to the draft-private copy.
+		// Write() copies the LOD if it's still shared with a published version.
 		FRealtimeMeshLODProxy& LOD = Slot.Write();
 		TouchedLODIndices.Add(LODKey.Index());
 		return &LOD;
@@ -196,17 +185,14 @@ namespace RealtimeMesh
 
 		TCowPtr<FRealtimeMeshLODProxy>& Slot = LODs[LODKey];
 
-		// If the LOD node is shared with a published snapshot, every buffer set under it is
-		// shared too — an in-place write would corrupt that snapshot. Bail.
+		// A shared LOD means its buffer sets are shared too; an in-place write would corrupt that snapshot.
 		if (!Slot.IsValid() || !Slot.IsUnique())
 		{
 			return nullptr;
 		}
 
-		// Unique: return the existing LOD without ever cloning (GetUniqueUnchecked, not
-		// Write(), so a concurrent GT holder appearing after IsUnique() can't cause a
-		// clone-and-rebind of this published slot). The buffer set node is then checked
-		// for uniqueness in turn.
+		// GetUniqueUnchecked, not Write(): a game-thread reference appearing after IsUnique() must not
+		// trigger a copy-and-rebind of this published slot.
 		return Slot.GetUniqueUnchecked()->FindUniqueBufferSetForInPlace(BufferSetKey);
 	}
 
@@ -220,7 +206,6 @@ namespace RealtimeMesh
 		}
 		else if (LODs[LODKey].IsValid())
 		{
-			// Don't wipe an already-populated LOD proxy — "IfNotExists" means leave it be.
 			return;
 		}
 
@@ -235,10 +220,6 @@ namespace RealtimeMesh
 		if (LODs.IsValidIndex(LODKey))
 		{
 			LODs[LODKey].Reset();
-			// Removing a LOD invalidates LOD indices in the touched set (especially
-			// after the trim loop below), so just reset; the next UpdatedCachedState
-			// will run on whatever's left.
-			TouchedLODIndices.Reset();
 
 			for (int32 Index = LODs.Num() - 1; Index >= 0; Index--)
 			{
@@ -249,6 +230,16 @@ namespace RealtimeMesh
 				else
 				{
 					break;
+				}
+			}
+
+			// Drop only the trimmed indices: LODs edited earlier in the batch still need their cached state updated.
+			const int32 NumLODs = LODs.Num();
+			for (auto It = TouchedLODIndices.CreateIterator(); It; ++It)
+			{
+				if (*It >= NumLODs)
+				{
+					It.RemoveCurrent();
 				}
 			}
 		}
@@ -264,32 +255,26 @@ namespace RealtimeMesh
 	}
 #endif
 
-	void FRealtimeMeshProxy::UpdatedCachedState(FRHICommandListBase& RHICmdList)
+	void FRealtimeMeshProxy::UpdateCachedState(FRHICommandListBase& RHICmdList)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshProxy::UpdatedCachedState);
+		TRACE_CPUPROFILER_EVENT_SCOPE(FRealtimeMeshProxy::UpdateCachedState);
 
-		// Refresh per-LOD cached state for touched LODs first. Untouched LODs
-		// retain whatever cached state they had when they were cloned from the
-		// previous version — by construction nothing in them changed.
+		// Untouched LODs keep the cached state they were cloned with.
 		for (const int32 LODIndex : TouchedLODIndices)
 		{
 			if (LODs.IsValidIndex(LODIndex) && LODs[LODIndex].IsValid())
 			{
-				// .Write() is a no-op clone here since FindWorkspaceLOD already
-				// ensured the slot is draft-private. UpdateCachedState is a
-				// mutating method, so we need the mutable reference.
+				// Touched slots are already draft-private, so Write() doesn't copy.
 				LODs[LODIndex].Write().UpdateCachedState(RHICmdList);
 			}
 		}
 
-		// Aggregate LOD draw masks into the proxy's masks.
 		DrawMask = FRealtimeMeshDrawMask();
 		ActiveLODMask = FRealtimeMeshLODMask(false, REALTIME_MESH_MAX_LODS);
 		ScreenPercentageNextLODMask = FRealtimeMeshLODMask(false, REALTIME_MESH_MAX_LODS);
 		ActiveStaticLODMask = FRealtimeMeshLODMask(false, REALTIME_MESH_MAX_LODS);
 		ActiveDynamicLODMask = FRealtimeMeshLODMask(false, REALTIME_MESH_MAX_LODS);
 
-		bool bHasInvalidStaticRayTracingSection = false;
 		for (int32 LODIndex = 0; LODIndex < LODs.Num(); LODIndex++)
 		{
 			if (!LODs[LODIndex].IsValid())
@@ -301,26 +286,17 @@ namespace RealtimeMesh
 			const auto LODDrawMask = LOD.GetDrawMask();
 			DrawMask |= LODDrawMask;
 
-			// if a lod has ray tracing data after a lod that doesn't we have to use dynamic ray tracing for the entire mesh
-			if (bHasInvalidStaticRayTracingSection && LODDrawMask.CanRenderInStaticRayTracing())
-			{
-				DrawMask.SetFlag(ERealtimeMeshDrawMask::DynamicRayTracing);
-			}
-			bHasInvalidStaticRayTracingSection |= !LODDrawMask.CanRenderInStaticRayTracing();
-
 			if (LODDrawMask.HasAnyFlags())
 			{
 				ActiveLODMask[LODIndex] = true;
 				ScreenPercentageNextLODMask[REALTIME_MESH_MAX_LOD_INDEX - LODIndex] = true;
-				ActiveStaticLODMask[LODIndex] = LODDrawMask.ShouldRenderStaticPath();
-				ActiveDynamicLODMask[LODIndex] = LODDrawMask.ShouldRenderDynamicPath();
+				ActiveStaticLODMask[LODIndex] = LODDrawMask.DrawsStaticBatches();
+				ActiveDynamicLODMask[LODIndex] = LODDrawMask.DrawsDynamicBatches();
 			}
 		}
 
 		check(!DrawMask.HasAnyFlags() || ActiveLODMask.CountSetBits() > 0);
 
-		// Flatten the active-LOD masks into linear index lists so scene proxies
-		// can walk them with a tight for-loop at draw time.
 		ActiveLODIndices.Reset();
 		ActiveStaticLODIndices.Reset();
 		ActiveDynamicLODIndices.Reset();
@@ -346,15 +322,15 @@ namespace RealtimeMesh
 			}
 		}
 
-		// PROXY-F21: precompute the per-LOD screen-size ranges now that the LOD screen
-		// sizes and ScreenPercentageNextLODMask are final. Per-frame LOD helpers then
-		// index ScreenSizeRanges instead of recomputing (pinning shared ptrs + mask
-		// rescan) per LOD per view per frame.
-		ScreenSizeRanges.Reset();
-		ScreenSizeRanges.SetNum(LODs.Num());
-		for (int32 LODIndex = 0; LODIndex < LODs.Num(); LODIndex++)
+		// The engine's batch Min/MaxScreenSize convention, which GPU instance culling picks each instance's LOD
+		// with: a LOD draws from the next active LOD's screen size up to its own; the first active LOD is unbounded.
+		ScreenSizeRanges.Init(TRange<float>(0.0f, TNumericLimits<float>::Max()), LODs.Num());
+		for (int32 Position = 0; Position < ActiveLODIndices.Num(); Position++)
 		{
-			ScreenSizeRanges[LODIndex] = ComputeScreenSizeRangeForLOD(LODIndex);
+			const int32 LODIndex = ActiveLODIndices[Position];
+			const float MaxScreenSize = Position == 0 ? TNumericLimits<float>::Max() : GetLODScreenSize(LODIndex);
+			const float MinScreenSize = Position + 1 < ActiveLODIndices.Num() ? GetLODScreenSize(ActiveLODIndices[Position + 1]) : 0.0f;
+			ScreenSizeRanges[LODIndex] = TRange<float>(MinScreenSize, MaxScreenSize);
 		}
 
 		TouchedLODIndices.Reset();
@@ -368,6 +344,7 @@ namespace RealtimeMesh
 		TouchedLODIndices.Reset();
 
 		NaniteResources.Reset();
+		SetHasNaniteData_GT(false);
 		DistanceField.Reset();
 		CardRepresentation.Reset();
 		DrawMask = FRealtimeMeshDrawMask();
@@ -383,10 +360,8 @@ namespace RealtimeMesh
 
 	TSharedRef<FRealtimeMeshProxy> FRealtimeMeshProxy::Clone() const
 	{
-		// Build a fresh proxy that initially shares every LOD TCowPtr with this
-		// one. Lazy COW: the clone only diverges from us along whatever paths the
-		// next batch of tasks actually mutates.
 		const TSharedRef<FRealtimeMeshProxy> Cloned = MakeShareable(new FRealtimeMeshProxy(Context), FRealtimeMeshRenderThreadDeleter<FRealtimeMeshProxy>());
+		Cloned->VersionNumber = VersionNumber + 1;
 		Cloned->LODs = LODs;
 		Cloned->DrawMask = DrawMask;
 		Cloned->ActiveLODMask = ActiveLODMask;
@@ -400,8 +375,6 @@ namespace RealtimeMesh
 		Cloned->DistanceField = DistanceField;
 		Cloned->CardRepresentation = CardRepresentation;
 		Cloned->NaniteResources = NaniteResources;
-		// PROXY-F17: atomic load/store — the GT may be writing this flag on the
-		// published proxy (SetHasNaniteData_GT) while this RT clone reads it.
 		Cloned->bHasNaniteData.store(bHasNaniteData.load(std::memory_order_relaxed), std::memory_order_relaxed);
 #if UE_ENABLE_DEBUG_DRAWING
 		Cloned->bHasCollisionData = bHasCollisionData;
@@ -409,7 +382,7 @@ namespace RealtimeMesh
 		Cloned->CollisionResponse = CollisionResponse;
 		Cloned->CachedAggGeom = CachedAggGeom;
 #endif
-		// TouchedLODIndices intentionally left empty — that's draft scratch.
+		// TouchedLODIndices intentionally left empty.
 		return Cloned;
 	}
 }
